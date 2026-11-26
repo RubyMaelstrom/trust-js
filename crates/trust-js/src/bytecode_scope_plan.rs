@@ -199,6 +199,11 @@ impl crate::ast::Function {
         })
     }
 
+    /// A completed syntax-only capture analysis, without planning a function on this path.
+    pub(super) fn cached_capture_scan(&self) -> Option<&PlanScan> {
+        self.scopes.plan.get()?.scan.as_deref()
+    }
+
     /// The planned records around the function (see [`OuterContext`]), if its enclosing
     /// function's plan recorded them.
     pub(crate) fn outer_context_rc(&self) -> Option<Rc<OuterContext>> {

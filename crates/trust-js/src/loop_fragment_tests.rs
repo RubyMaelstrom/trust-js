@@ -268,6 +268,37 @@ fn fragment_function_context_preserves_this_super_newtarget_and_eval_bindings() 
 }
 
 #[test]
+fn fragment_keeps_captured_and_private_bindings_in_the_active_function() {
+    use crate::bytecode::loop_fragment::TEST_FRAGMENT_PLAN_REUSE;
+    TEST_FRAGMENT_PLAN_REUSE.with(|count| count.set(0));
+    context_check(
+        r#"function run(seed, readSeed = () => seed) {
+            let captured = readSeed(), uncaptured = seed;
+            const read = () => captured;
+            try {
+                enableFragments();
+                for (let i = 0; i < 800; i++) {
+                    captured += 2;
+                    uncaptured += 3;
+                    if (read() !== seed + 2 * (i + 1)) throw Error('stale capture');
+                }
+            } finally {
+                if (read() !== captured) throw Error('stale cleanup');
+            }
+            return [captured, uncaptured].join('|');
+        }
+        [run(4), run(11)].join('|')"#,
+        "1604|2404|1611|2411",
+        1,
+    );
+    let reuse = TEST_FRAGMENT_PLAN_REUSE.with(|count| count.get());
+    assert_eq!(
+        reuse > 0,
+        crate::bytecode::scope_plan::scope_plans_enabled()
+    );
+}
+
+#[test]
 fn fragment_return_unwinds_owned_iterators_then_parked_ast_handlers_once() {
     context_check(
         r#"var log=[];function iterable(name){return {[Symbol.iterator](){

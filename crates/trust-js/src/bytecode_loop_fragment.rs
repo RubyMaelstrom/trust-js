@@ -450,6 +450,7 @@ thread_local! {
     pub(crate) static TEST_PRIVATE_FRAGMENT_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static TEST_FRAGMENT_COMPILES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static TEST_FRAGMENT_CACHE_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static TEST_FRAGMENT_PLAN_REUSE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -525,13 +526,25 @@ fn function_private_bindings(
     if env.borrow().under_with() || !function_owns_loop(&function, site) {
         return Vec::new();
     }
-    let Some((captured, _, _, runtime_lexicals, direct_eval)) = CaptureScan::run(&function, false)
-    else {
-        return Vec::new();
+    // Reuse the owning function's completed syntax analysis, even when this Realm has
+    // no fragment for the loop yet. The live bindings below still belong to this call
+    // (ECMA-262 ResolveBinding and FunctionDeclarationInstantiation).
+    let fresh_scan;
+    let (captured, runtime_lexicals) = match function.cached_capture_scan() {
+        Some(scan) if scan.direct_eval || scan.with => return Vec::new(),
+        Some(scan) => {
+            #[cfg(test)]
+            TEST_FRAGMENT_PLAN_REUSE.with(|count| count.set(count.get() + 1));
+            (&scan.captured, &scan.runtime)
+        }
+        None => {
+            fresh_scan = CaptureScan::run(&function, false);
+            let Some((captured, _, _, runtime_lexicals, false)) = &fresh_scan else {
+                return Vec::new();
+            };
+            (captured, runtime_lexicals)
+        }
     };
-    if direct_eval {
-        return Vec::new();
-    }
     let root = crate::interpreter::nearest_var_env(env);
     if Env::ptr_eq(&root, &closure)
         || Env::ptr_eq(&root, &i.global_env)
@@ -598,6 +611,52 @@ fn function_private_bindings(
         }
     }
     names
+}
+
+#[test]
+fn fragment_capture_plan_agrees_with_the_strict_scan() {
+    let examples = [
+        (r#"function run(seed, readSeed = () => seed) {
+            let live = readSeed(), separate = seed;
+            class Reader { value() { return live; } }
+            for (let index = 0; index < 10; index++) {
+                live += index;
+                const iteration = () => index;
+                separate += iteration();
+            }
+            return new Reader().value() + separate;
+        }"#, false, false),
+        ("function run() { let live = 1; return () => eval('live'); }", true, false),
+        ("function run(scope) { let live = 1; return function () { with (scope) { return live; } }; }", false, true),
+    ];
+    for (source, direct_eval, with) in examples {
+        let body = crate::parse_host_script(source, false)
+            .unwrap_or_else(|error| panic!("fixture parse failed: {}", error.message));
+        let Stmt::FuncDecl(function) = &body[0] else {
+            panic!("fixture declares a function");
+        };
+        // An uninitialized plan takes the original strict-scan route and that
+        // scan does not populate the plan.
+        assert!(function.cached_capture_scan().is_none());
+        let strict = CaptureScan::run(function, false);
+        assert!(function.cached_capture_scan().is_none());
+        assert_eq!(strict.is_none(), direct_eval || with);
+
+        let plan = function.scope_plan(false);
+        let cached = function.cached_capture_scan();
+        if !super::scope_plan::scope_plans_enabled() {
+            assert!(cached.is_none());
+            continue;
+        }
+        let cached = cached.expect("syntax-only plan");
+        assert!(std::ptr::eq(cached, plan.scan.as_deref().unwrap()));
+        assert_eq!((cached.direct_eval, cached.with), (direct_eval, with));
+        if let Some((captured, _, _, runtime, false)) = strict {
+            assert!(captured.contains("live"));
+            assert_eq!(cached.captured, captured);
+            assert_eq!(cached.runtime, runtime);
+        }
+    }
 }
 
 fn compile_with_private(
