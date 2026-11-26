@@ -355,6 +355,7 @@ use std::time::{Duration, Instant};
 use value::Value;
 
 pub use interrupt::{InterruptReason, RuntimeInterrupt};
+pub use modules::FetchedModule;
 pub use stack_trace::SourceOrigin;
 
 /// Unstable, opt-in process JIT/collector and per-Agent managed-memory diagnostics for TRust JS's
@@ -956,9 +957,7 @@ impl Engine {
         &mut self,
         loader: impl Fn(&str, &str) -> Option<(String, String)> + 'static,
     ) {
-        self.interp.module_loader = Some(std::rc::Rc::new(
-            move |s: &str, r: &str, _a: Option<&str>| loader(s, r),
-        ));
+        self.set_module_loader_attrs(move |specifier, referrer, _| loader(specifier, referrer));
     }
 
     /// [`Engine::set_module_loader`], with import attributes: the loader also receives the
@@ -970,6 +969,16 @@ impl Engine {
     pub fn set_module_loader_attrs(
         &mut self,
         loader: impl Fn(&str, &str, Option<&str>) -> Option<(String, String)> + 'static,
+    ) {
+        self.set_fetched_module_loader(move |specifier, referrer, attrs| {
+            loader(specifier, referrer, attrs).map(Into::into)
+        });
+    }
+
+    /// Install an attribute-aware loader that preserves the response URL of a redirected module.
+    pub fn set_fetched_module_loader(
+        &mut self,
+        loader: impl Fn(&str, &str, Option<&str>) -> Option<FetchedModule> + 'static,
     ) {
         self.interp.module_loader = Some(std::rc::Rc::new(loader));
     }
@@ -1005,6 +1014,15 @@ impl Engine {
         &mut self,
         request_id: u64,
         result: Option<(String, String)>,
+    ) -> bool {
+        self.finish_dynamic_fetched_module(request_id, result.map(Into::into))
+    }
+
+    /// Complete a dynamic module load with the authorized source and its response URL.
+    pub fn finish_dynamic_fetched_module(
+        &mut self,
+        request_id: u64,
+        result: Option<FetchedModule>,
     ) -> bool {
         self.interp.activate_gc_heap();
         self.interp
@@ -1062,8 +1080,22 @@ impl Engine {
         key: &str,
         loader: impl Fn(&str, &str, Option<&str>) -> Option<(String, String)> + 'static,
     ) -> Result<ExecutionOutcome, ParseError> {
+        self.eval_fetched_module_interruptible(src, key, None, move |specifier, referrer, attrs| {
+            loader(specifier, referrer, attrs).map(Into::into)
+        })
+    }
+
+    /// Evaluate a fetched module and its dependencies, preserving distinct request and response
+    /// URLs for redirected scripts. Host interruption remains distinct from a JavaScript throw.
+    pub fn eval_fetched_module_interruptible(
+        &mut self,
+        src: &str,
+        key: &str,
+        response_url: Option<&str>,
+        loader: impl Fn(&str, &str, Option<&str>) -> Option<FetchedModule> + 'static,
+    ) -> Result<ExecutionOutcome, ParseError> {
         self.interp.activate_gc_heap();
-        self.interp.module_loader = Some(std::rc::Rc::new(loader));
+        self.set_fetched_module_loader(loader);
         let authority = self.interp.default_load_authority();
         let (result, evaluation) = self.interp.with_author_entry(|interp| {
             let origin = interp.new_referrer_record(
@@ -1073,7 +1105,7 @@ impl Engine {
                 crate::agent_control::ReferrerKind::Realm,
             );
             interp.with_runtime_origin(Some(origin), |interp| {
-                let result = interp.load_module(key, src);
+                let result = interp.load_module(key, src, response_url);
                 (result, interp.module_evaluation_promise(key))
             })
         });
@@ -2085,6 +2117,105 @@ mod module_host_context_tests {
         );
         assert_eq!(requests.borrow()[1], ("./dep.js".into(), base.into()));
         assert!(engine.interp.prepared_modules.is_empty());
+    }
+
+    #[test]
+    fn demanded_module_uses_its_response_url_without_preload_preparation() {
+        let mut engine = Engine::new();
+        let key = "https://test.invalid/request";
+        let base = "https://test.invalid/redirected/entry.js";
+        let source = r#"
+            import {value} from "./dep.js";
+            export const url = import.meta.url;
+            export const answer = value;
+            export function dynamic() { return import("./dep.js"); }
+            export function location() { return new Error("module source").stack; }
+        "#;
+        engine.set_host_job_context(17);
+        engine.set_fetched_module_loader(move |request, referrer, _| match request {
+            "entry" => Some(FetchedModule {
+                request_url: key.into(),
+                source: source.into(),
+                response_url: Some(base.into()),
+            }),
+            "./dep.js" if referrer == base => Some(
+                (
+                    "https://test.invalid/redirected/dep.js".into(),
+                    "export const value = 42;".into(),
+                )
+                    .into(),
+            ),
+            _ => None,
+        });
+        engine
+            .eval(
+                r#"import("entry").then(async ns => {
+            const same = ns === await import("entry");
+            const dep = await ns.dynamic();
+            globalThis.observed = same && ns.answer === 42 && dep.value === 42 &&
+                ns.url === "https://test.invalid/redirected/entry.js" &&
+                ns.location().includes("https://test.invalid/redirected/entry.js:6:");
+        });"#,
+                false,
+            )
+            .unwrap();
+        assert!(matches!(engine.eval("observed", false), Ok(Completion::Value(v)) if v == "true"));
+        assert!(engine.interp.prepared_modules.is_empty());
+    }
+
+    #[test]
+    fn asynchronous_fetched_module_retains_request_identity_and_response_base() {
+        let mut engine = Engine::new();
+        engine.set_host_job_context(17);
+        let requested = "https://test.invalid/entry";
+        let final_url = "https://test.invalid/sub/entry.js";
+        let source = r#"
+            import {value} from "./dep.js";
+            export const url = import.meta.url;
+            export const answer = value;
+        "#;
+        engine.prepare_module_source(requested, "https://test.invalid/stale/entry.js", source);
+        let pending = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let requests = pending.clone();
+        engine.set_async_dynamic_module_loader_with_context(move |id, context, spec, _, _| {
+            assert_eq!(context, 17);
+            requests.borrow_mut().push((id, spec.to_owned()));
+            true
+        });
+        engine.set_fetched_module_loader(move |specifier, referrer, _| {
+            (specifier == "./dep.js" && referrer == final_url).then(|| {
+                (
+                    "https://test.invalid/sub/dep.js".to_owned(),
+                    "export const value = 42;".to_owned(),
+                )
+                    .into()
+            })
+        });
+        engine
+            .eval(
+                r#"Promise.all([import("entry"), import("entry"), import("sub/entry.js")])
+                    .then(([first, second, direct]) => {
+                      globalThis.observed = first === second && first !== direct &&
+                        first.url === direct.url && first.url === "https://test.invalid/sub/entry.js" &&
+                        first.answer === 42 && direct.answer === 42;
+                    });"#,
+                false,
+            )
+            .unwrap();
+        assert_eq!(pending.borrow().len(), 3);
+        for (id, specifier) in pending.take() {
+            let redirected = specifier == "entry";
+            assert!(engine.finish_dynamic_fetched_module(
+                id,
+                Some(FetchedModule {
+                    request_url: if redirected { requested } else { final_url }.into(),
+                    source: source.into(),
+                    response_url: redirected.then(|| final_url.to_owned()),
+                }),
+            ));
+        }
+        engine.run_microtasks_interruptible().unwrap();
+        assert!(matches!(engine.eval("observed", false), Ok(Completion::Value(v)) if v == "true"));
     }
 
     #[test]

@@ -20,10 +20,31 @@ use crate::value::{Object, Property, Value};
 use std::collections::HashMap;
 use std::rc::Rc;
 
+/// Source and provenance from one successful host module load.
+pub struct FetchedModule {
+    /// The resolved request key, used for module identity.
+    pub request_url: String,
+    /// The decoded source (or the contents of an import with a type attribute).
+    pub source: String,
+    /// The effective source and referrer URL, when different from the request key.
+    pub response_url: Option<String>,
+}
+
+impl From<(String, String)> for FetchedModule {
+    fn from((request_url, source): (String, String)) -> Self {
+        Self {
+            request_url,
+            source,
+            response_url: None,
+        }
+    }
+}
+
+pub(crate) type ModuleLoader = dyn Fn(&str, &str, Option<&str>) -> Option<FetchedModule>;
+
 // One Engine can host more than one HTML environment settings object. The
 // embedder's opaque host-job context is therefore part of the module-map key,
-// while the canonical URL remains the only value exposed to loaders and
-// `import.meta.url`. Context zero keeps the historical spelling so standalone
+// while loaders only see the public referrer. Context zero keeps the historical spelling so standalone
 // and command-line embedders pay no allocation or compatibility cost.
 const MODULE_CONTEXT_SEPARATOR: char = '\0';
 
@@ -162,15 +183,29 @@ pub(crate) struct ModuleRec {
 #[cfg_attr(not(feature = "embed"), allow(dead_code))]
 pub(crate) enum PreparedModule {
     Source(Rc<Vec<Stmt>>, Rc<crate::stack_trace::ScriptSource>),
-    Error(String, Value),
+    Error {
+        text: String,
+        response_url: String,
+        error: Value,
+    },
 }
 
 impl PreparedModule {
     fn text(&self) -> &str {
         match self {
             Self::Source(_, source) => source.text(),
-            Self::Error(text, _) => text,
+            Self::Error { text, .. } => text,
         }
+    }
+
+    fn matches(&self, text: &str, response_url: Option<&str>) -> bool {
+        self.text() == text
+            && response_url.is_none_or(|url| match self {
+                Self::Source(_, source) => {
+                    source.referrer().is_some_and(|base| base.as_ref() == url)
+                }
+                Self::Error { response_url, .. } => response_url == url,
+            })
     }
 
     pub(crate) fn scan_retained_memory(&self, visitor: &mut crate::memory::Visitor) -> usize {
@@ -180,9 +215,13 @@ impl PreparedModule {
                 visitor.script_source(source);
                 0
             }
-            Self::Error(text, error) => {
+            Self::Error {
+                text,
+                response_url,
+                error,
+            } => {
                 visitor.value(error);
-                text.capacity()
+                text.capacity() + response_url.capacity()
             }
         }
     }
@@ -190,7 +229,7 @@ impl PreparedModule {
 
 impl crate::gc_trace::GcTrace for PreparedModule {
     fn trace_gc(&self, sink: &mut dyn crate::gc_trace::GcSink) {
-        if let Self::Error(_, error) = self {
+        if let Self::Error { error, .. } = self {
             error.trace_gc(sink);
         }
     }
@@ -412,13 +451,24 @@ impl Interp {
 
     /// Load, link, and evaluate the module identified by canonical `key` (with initial `src`),
     /// returning its namespace object.
-    pub(crate) fn load_module(&mut self, key: &str, src: &str) -> Result<Value, Abrupt> {
+    pub(crate) fn load_module(
+        &mut self,
+        key: &str,
+        src: &str,
+        response_url: Option<&str>,
+    ) -> Result<Value, Abrupt> {
         if !self.authority_is_live(self.load_authority()) {
             return Err(self.throw("TypeError", "module load authority has retired"));
         }
         let key = authority_module_key(self.realm_id, self.load_authority(), key);
         // Phase 1: parse the whole graph (so every module's export tables exist before any linking).
-        self.load_requested_modules(&key, Some(ModuleSource::Source(src.to_string())))?;
+        self.load_requested_modules(
+            &key,
+            Some(ModuleSource::Source {
+                text: src.to_string(),
+                response_url: response_url.map(str::to_owned),
+            }),
+        )?;
         // Phase 2: link (hoist bindings, wire live imports, build namespaces) depth-first.
         self.link_module(&key)?;
         // Phase 3: evaluate module bodies depth-first. A graph containing top-level await
@@ -546,10 +596,11 @@ impl Interp {
                 source.set_referrer(Rc::from(base));
                 PreparedModule::Source(Rc::new(body), source)
             }
-            Err(error) => PreparedModule::Error(
-                text.into_owned(),
-                self.make_error("SyntaxError", error.message),
-            ),
+            Err(error) => PreparedModule::Error {
+                text: text.into_owned(),
+                response_url: base.to_owned(),
+                error: self.make_error("SyntaxError", error.message),
+            },
         };
         self.prepared_modules.insert(key, prepared);
     }
@@ -589,10 +640,11 @@ impl Interp {
         // A synthetic module (CreateDefaultExportSyntheticModule) has no code: it is an empty
         // module whose `default` binding holds a value made here, once, from the loaded contents.
         // An invalid JSON module fails the load (ParseJSONModule) before any module evaluates.
-        let (src, default_export) = match src {
-            Some(ModuleSource::Source(src)) => (src, None),
+        let (src, response_url, default_export) = match src {
+            Some(ModuleSource::Source { text, response_url }) => (text, response_url, None),
             Some(ModuleSource::Synthetic(contents)) => (
                 String::new(),
+                None,
                 Some(self.synthetic_default_export(contents)?),
             ),
             None => return Err(self.throw("TypeError", format!("module not found: {key}"))),
@@ -600,23 +652,30 @@ impl Interp {
         // Module source text comes from the host (its loaders and entry points): Rust text, in
         // which a character of the engine's lone-surrogate range is a real character.
         let text = crate::jstr::from_text(&src);
-        let prepared = self
-            .prepared_modules
-            .get(key)
-            .filter(|prepared| default_export.is_none() && prepared.text() == text);
+        let prepared = self.prepared_modules.get(key).filter(|prepared| {
+            default_export.is_none() && prepared.matches(&text, response_url.as_deref())
+        });
         let (body, source) = match prepared {
             Some(PreparedModule::Source(body, source)) => (body.clone(), source.clone()),
-            Some(PreparedModule::Error(_, error)) => return Err(Abrupt::Throw(*error)),
+            Some(PreparedModule::Error { error, .. }) => return Err(Abrupt::Throw(*error)),
             None => {
-                let origin = crate::stack_trace::SourceOrigin::new(module_map_url(key));
+                let origin = crate::stack_trace::SourceOrigin::new(
+                    response_url
+                        .as_deref()
+                        .unwrap_or_else(|| module_map_url(key)),
+                );
                 let (body, source) = crate::parser::parse_module_from(&text, Some(&origin))
                     .map_err(|e| self.throw("SyntaxError", e.message))?;
                 // The Module Record is the ScriptOrModule of its code; it refers by its URL.
-                source.set_referrer(Rc::from(module_meta_url(key)));
+                source.set_referrer(
+                    response_url
+                        .as_deref()
+                        .map_or_else(|| Rc::from(module_meta_url(key)), Rc::from),
+                );
                 (Rc::new(body), source)
             }
         };
-        let referrer = if prepared.is_some() {
+        let referrer = if prepared.is_some() || response_url.is_some() {
             source
                 .referrer()
                 .map_or(module_map_url(key), |url| url.as_ref())
@@ -670,7 +729,6 @@ impl Interp {
                 Some(t @ ("json" | "text" | "bytes")) => format!("{canon}#{t}"),
                 _ => canon,
             };
-            let dsrc = typed_module_source(dsrc, attr_type.as_deref());
             resolved.insert(map_key, canon.clone());
             if !dep_keys.contains(&canon) {
                 dep_keys.push(canon.clone());
@@ -851,13 +909,13 @@ impl Interp {
         Ok(())
     }
 
-    /// Fetch a dependency's `(canonical_key, source)` via the host loader.
+    /// Fetch a dependency and qualify its request key with the load authority.
     fn fetch_module(
         &mut self,
         specifier: &str,
         referrer: &str,
         attr_type: Option<&str>,
-    ) -> Result<(String, String), Abrupt> {
+    ) -> Result<(String, ModuleSource), Abrupt> {
         let loader = match &self.module_loader {
             Some(l) => l.clone(),
             None => return Err(self.throw("TypeError", "no module loader configured")),
@@ -869,9 +927,9 @@ impl Interp {
         let public_referrer = module_map_url(referrer);
         let loaded = self.with_host_callback(|_| loader(specifier, public_referrer, attr_type));
         match loaded {
-            Some((canonical, source)) => Ok((
-                authority_module_key(self.realm_id, authority, &canonical),
-                source,
+            Some(loaded) => Ok((
+                authority_module_key(self.realm_id, authority, &loaded.request_url),
+                typed_module_source(loaded, attr_type),
             )),
             None => Err(self.throw(
                 "TypeError",
@@ -2257,7 +2315,6 @@ impl Interp {
                 Some(t @ ("json" | "text" | "bytes")) => format!("{canon}#{t}"),
                 _ => canon,
             };
-            let src = typed_module_source(src, attr_type);
             self.load_requested_modules(&canon, Some(src))?;
             self.link_module(&canon)?;
             Ok(canon)
@@ -2275,7 +2332,7 @@ impl Interp {
     pub(crate) fn finish_dynamic_module_load(
         &mut self,
         request_id: u64,
-        result: Option<(String, String)>,
+        result: Option<FetchedModule>,
     ) -> bool {
         let pending = self
             .gc_heap
@@ -2304,7 +2361,7 @@ impl Interp {
     fn finish_routed_dynamic_import(
         &mut self,
         pending: &PendingDynamicImport,
-        result: Option<(String, String)>,
+        result: Option<FetchedModule>,
     ) {
         let request = crate::agent_control::LoadedRequest {
             specifier: pending.specifier.clone(),
@@ -2317,13 +2374,14 @@ impl Interp {
             Ok(key)
         } else {
             match result {
-                Some((canon, source)) => {
-                    let canon = authority_module_key(self.realm_id, pending.authority, &canon);
+                Some(loaded) => {
+                    let canon =
+                        authority_module_key(self.realm_id, pending.authority, &loaded.request_url);
                     let canon = match pending.attr_type.as_deref() {
                         Some(t @ ("json" | "text" | "bytes")) => format!("{canon}#{t}"),
                         _ => canon,
                     };
-                    let source = typed_module_source(source, pending.attr_type.as_deref());
+                    let source = typed_module_source(loaded, pending.attr_type.as_deref());
                     self.load_requested_modules(&canon, Some(source))
                         .and_then(|()| self.link_module(&canon))
                         .map(|()| canon)
@@ -2533,7 +2591,11 @@ fn dynamic_import_reject(i: &mut Interp, _t: Value, args: &[Value]) -> Result<Va
 /// What a host loaded for one module request.
 pub(crate) enum ModuleSource {
     /// ECMAScript source text: a Source Text Module Record.
-    Source(String),
+    Source {
+        text: String,
+        // HTML #fetch-a-single-module-script uses the response URL as the base.
+        response_url: Option<String>,
+    },
     /// The contents of a `with { type: ... }` import, which becomes a Synthetic Module Record.
     Synthetic(SyntheticContents),
 }
@@ -2550,12 +2612,17 @@ pub(crate) enum SyntheticContents {
 
 /// The module a `with { type: ... }` import loads from `text`: a synthetic JSON, text or bytes
 /// module, or ordinary source text for an unknown type.
-pub(crate) fn typed_module_source(text: String, attr_type: Option<&str>) -> ModuleSource {
+fn typed_module_source(loaded: FetchedModule, attr_type: Option<&str>) -> ModuleSource {
+    let FetchedModule {
+        source: text,
+        response_url,
+        ..
+    } = loaded;
     ModuleSource::Synthetic(match attr_type {
         Some("json") => SyntheticContents::Json(text),
         Some("text") => SyntheticContents::Text(text),
         Some("bytes") => SyntheticContents::Bytes(text),
-        _ => return ModuleSource::Source(text),
+        _ => return ModuleSource::Source { text, response_url },
     })
 }
 

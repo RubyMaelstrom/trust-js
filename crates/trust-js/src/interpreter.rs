@@ -5200,13 +5200,11 @@ pub struct Interp {
     pub(crate) module_recs: std::collections::HashMap<String, crate::modules::ModuleRec>,
     /// Parse results for the current settings object's fetched, unevaluated module scripts.
     pub(crate) prepared_modules: std::collections::HashMap<String, crate::modules::PreparedModule>,
-    /// Host module loader: `(specifier, referrer, attr_type)` → `(canonical_key, source)`.
+    /// Host module loader: `(specifier, referrer, attr_type)` → loaded module.
     /// `attr_type` is the import's `with { type: ... }` attribute — an attribute-aware host
     /// returns RAW file contents for `json`/`text`/`bytes` (binary latin-1-decoded, one char per
     /// byte) and the engine synthesizes the wrapper module; attribute-blind hosts ignore it.
-    #[allow(clippy::type_complexity)]
-    pub(crate) module_loader:
-        Option<Rc<dyn Fn(&str, &str, Option<&str>) -> Option<(String, String)>>>,
+    pub(crate) module_loader: Option<Rc<crate::modules::ModuleLoader>>,
     /// Optional asynchronous host hook for dynamic `import()`. The hook accepts a stable request
     /// id and starts HostLoadImportedModule; the embedder later calls
     /// `Engine::finish_dynamic_module_load` with the fetched source or failure.
