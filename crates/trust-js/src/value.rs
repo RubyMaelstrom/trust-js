@@ -8896,7 +8896,7 @@ fn shape_transition(
     parent: u32,
     key: PropKey,
     attrs: u8,
-    prefix: Option<&[(PropKey, u8)]>,
+    prefix: Option<&dyn Fn() -> Vec<(PropKey, u8)>>,
     map: Option<&NamedEntries>,
 ) -> (u32, Option<PropertyLayout>) {
     with_active_gc_heap(|heap| {
@@ -8950,6 +8950,8 @@ fn shape_transition(
         if let Some(layout) = shapes.layouts.get(id) {
             return (id, Some(layout.clone()));
         }
+        // Only a new shared layout needs a copy of the existing key prefix.
+        let prefix = prefix();
         if prefix.len() >= SHARED_LAYOUT_MAX_FIELDS {
             return (id, None);
         }
@@ -8963,7 +8965,7 @@ fn shape_transition(
         // Extend only matching predictions, never oscillate between incompatible branches.
         // No shape identity or observable property changes: field count still defines presence.
         let mut prefix_shape = empty_shape(class);
-        for &(name, attrs) in prefix {
+        for (name, attrs) in prefix {
             let Some(&prefix_id) = shapes.transitions.get(&(prefix_shape, name, attrs)) else {
                 break;
             };
@@ -11565,21 +11567,22 @@ impl Props {
                 self.entries.index_mut().unwrap().insert(key, slot);
             }
             if !(self.elem_mode() && key.as_index().is_some()) {
-                let prefix = (!self.elem_mode()
-                    && self.entries.len() < SHARED_LAYOUT_MAX_FIELDS
-                    && !self.entries.predicts(key, prop.attrs()))
-                .then(|| {
+                let describe_prefix = || {
                     self.entries
                         .iter()
                         .map(|(name, property)| (name, property.attrs()))
                         .collect::<Vec<_>>()
-                });
+                };
+                let prefix = (!self.elem_mode()
+                    && self.entries.len() < SHARED_LAYOUT_MAX_FIELDS
+                    && !self.entries.predicts(key, prop.attrs()))
+                .then_some(&describe_prefix as &dyn Fn() -> Vec<_>);
                 // A watched global's map takes a fresh serial (R-1, U2: `shape_transition`).
                 let (shape, layout) = shape_transition(
                     self.entries.shape,
                     key,
                     prop.attrs(),
-                    prefix.as_deref(),
+                    prefix,
                     Some(&self.entries),
                 );
                 self.entries.set_shape(shape);

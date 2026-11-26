@@ -59,7 +59,7 @@ fn property_shapes_foreign_mutation_cannot_alias_local_transition() {
             parent_shape,
             PropKey::from_text("delta"),
             PROP_PLAIN,
-            Some(&prefix),
+            Some(&|| prefix.to_vec()),
             None,
         );
         assert_ne!(
@@ -204,6 +204,37 @@ fn property_shapes_exhausted_array_length_hint_does_not_hide_named_properties() 
         (props.get("11").unwrap().value()).view(),
         ValueView::Num(11.0)
     ));
+}
+
+#[test]
+fn cached_transition_reuses_its_layout_without_collecting_the_prefix() {
+    let engine = Engine::new();
+    engine.interp.activate_gc_heap();
+    let first = PropKey::from_text("pc_prefix");
+    let second = PropKey::from_text("pc_successor");
+    let (parent, _) = shape_transition(empty_shape(2), first, PROP_PLAIN, Some(&Vec::new), None);
+    let attrs = PROP_WRITABLE as u8;
+    let (shape, layout) = shape_transition(
+        parent,
+        second,
+        attrs,
+        Some(&|| vec![(first, PROP_PLAIN)]),
+        None,
+    );
+    let (cached_shape, cached_layout) = shape_transition(
+        parent,
+        second,
+        attrs,
+        Some(&|| panic!("a known layout already describes its key prefix")),
+        None,
+    );
+    let layout = layout.unwrap();
+    let cached = cached_layout.unwrap();
+    assert_eq!(cached_shape, shape);
+    assert!(PropertyLayout::ptr_eq(&layout, &cached));
+    assert_eq!(&cached[..], &[first, second]);
+    assert_eq!(cached.attr(0), PROP_PLAIN);
+    assert_eq!(cached.attr(1), attrs);
 }
 
 #[test]
