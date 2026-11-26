@@ -21238,6 +21238,25 @@ fn to_property_key_symbol_result() {
 }
 
 #[test]
+fn to_property_key_preserves_string_units_and_conversion_order() {
+    assert_eq!(
+        run(r#"
+            const name = "\0symbol:\ud800\u{10ffff}";
+            const symbol = Symbol(name);
+            const order = [];
+            const key = { [Symbol.toPrimitive](hint) { order.push(hint); return name; } };
+            const object = { [key]: (order.push("value"), 7), [symbol]: 11 };
+            const names = Reflect.ownKeys(object);
+            [
+                order.join(","), names.length, names[0] === name, names[1] === symbol,
+                object[name], Object.getOwnPropertyDescriptor(object, symbol).value
+            ].join("|");
+        "#),
+        "string,value|2|true|true|7|11"
+    );
+}
+
+#[test]
 fn string_from_char_code_touint16() {
     // fromCharCode ToUint16's each argument.
     assert_eq!(run("String.fromCharCode(-1).charCodeAt(0)"), "65535");

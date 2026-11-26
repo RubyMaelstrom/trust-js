@@ -9214,20 +9214,19 @@ impl Interp {
         &mut self,
         v: &Value,
     ) -> Result<crate::value::PropertyKey, Abrupt> {
-        // A symbol key maps to its internal NUL-prefixed key; everything else is its string form.
-        if let ValueView::Sym(s) = &(v).view() {
-            return Ok(crate::value::PropertyKey::symbol(*s));
+        if let ValueView::Sym(symbol) = v.view() {
+            return Ok(crate::value::PropertyKey::symbol(symbol));
         }
-        // ToPropertyKey: ToPrimitive(hint String) first — a Symbol result stays a symbol key (rather
-        // than being stringified, which would throw), so `obj[wrapperWhoseToStringReturnsASymbol]`
-        // is a symbol-keyed access.
-        let prim = self.to_primitive(v, Hint::String)?;
-        if let ValueView::Sym(s) = &(prim).view() {
-            return Ok(crate::value::PropertyKey::symbol(*s));
+        // ECMA-262 ToPropertyKey keeps a Symbol and applies ToString to every other
+        // primitive. A String already contains the required sequence of code units.
+        let key = self.to_primitive(v, Hint::String)?;
+        match key.view() {
+            ValueView::Sym(symbol) => Ok(crate::value::PropertyKey::symbol(symbol)),
+            ValueView::Str(text) => Ok(crate::value::PropertyKey::string(text.text().into_owned())),
+            _ => Ok(crate::value::PropertyKey::string(
+                self.to_string(&key)?.text().into_owned(),
+            )),
         }
-        Ok(crate::value::PropertyKey::string(
-            self.to_string(&prim)?.to_string(),
-        ))
     }
 
     pub(crate) fn to_primitive(&mut self, v: &Value, hint: Hint) -> Result<Value, Abrupt> {
