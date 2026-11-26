@@ -128,7 +128,7 @@ pub(super) fn install_json(it: &mut Interp) {
         let mut pos = 0;
         let reviver = arg(args, 1);
         // A callable reviver walks the result via InternalizeJSONProperty from a `{ "": v }` root,
-        // recording primitive source spans for its `context` argument.
+        // recording the original values and primitive source spans for its `context` argument.
         if reviver.is_callable() {
             let (v, record) = json_parse_recorded(i, input, &mut pos)?;
             // A reviver can replace a later property before it is visited. Its originally
@@ -323,7 +323,7 @@ fn json_create_data_prop(i: &mut Interp, holder: &Value, key: &str, v: Value) ->
 }
 
 /// InternalizeJSONProperty: recursively walk the parsed value, applying the reviver bottom-up. The
-/// optional record carries primitive source text for the reviver's `context.source`.
+/// optional record carries original values and the primitive source for `context.source`.
 fn internalize_json_property(
     i: &mut Interp,
     holder: &Value,
@@ -332,6 +332,9 @@ fn internalize_json_property(
     record: Option<&JsonRecord>,
 ) -> Result<Value, Value> {
     let val = ab(i.get_member_key(holder, name))?;
+    // ECMA-262 #sec-internalizejsonproperty: a replaced container's children
+    // have no original parse records, even where their primitive values agree.
+    let record = record.filter(|record| same_value(&val, record.parsed_value()));
     if matches!((val).view(), ValueView::Obj(_)) {
         if json_is_array(i, &val)? {
             let len = match val.as_obj() {
@@ -341,7 +344,7 @@ fn internalize_json_property(
             for idx in 0..len {
                 let k = idx.to_string();
                 let child = match record {
-                    Some(JsonRecord::Arr(elems)) => elems.get(idx),
+                    Some(JsonRecord::Arr(elems, _)) => elems.get(idx),
                     _ => None,
                 };
                 let new_el = nested(i, |i| {
@@ -381,7 +384,7 @@ fn internalize_json_property(
             };
             for k in keys {
                 let child = match record {
-                    Some(JsonRecord::Obj(entries)) => entries
+                    Some(JsonRecord::Obj(entries, _)) => entries
                         .iter()
                         .find(|(key, _)| key == crate::value::decode_string_key(&k))
                         .map(|(_, r)| r),
@@ -401,10 +404,8 @@ fn internalize_json_property(
     // The `context` argument: a primitive leaf whose value is still the originally-parsed one (i.e.
     // not forward-modified by the reviver) exposes its exact source text.
     let context = i.new_object();
-    if let Some(JsonRecord::Prim(src, parsed)) = record {
-        if !matches!((val).view(), ValueView::Obj(_)) && same_value(&val, parsed) {
-            set_data(&context, "source", Value::lstr(src.clone()));
-        }
+    if let Some(JsonRecord::Prim(src, _)) = record {
+        set_data(&context, "source", Value::lstr(src.clone()));
     }
     ab(i.call(
         *reviver,
@@ -1013,12 +1014,12 @@ fn json_parse_value(i: &mut Interp, input: JsonInput<'_>, pos: &mut usize) -> Re
     }
 }
 
-/// A parallel parse tree recording the source text of every primitive leaf, so the JSON.parse
-/// reviver can receive a `context` argument with a `source` property (ES2025 source-text access).
+/// The original value at each position in a recorded JSON parse, with source text for primitives
+/// and child records for the containers (ECMA-262 #sec-json-parse-record).
 enum JsonRecord {
     Prim(String, Value),
-    Arr(Vec<JsonRecord>),
-    Obj(Vec<(String, JsonRecord)>),
+    Arr(Vec<JsonRecord>, Value),
+    Obj(Vec<(String, JsonRecord)>, Value),
 }
 
 impl crate::gc_trace::GcTrace for JsonRecord {
@@ -1026,10 +1027,11 @@ impl crate::gc_trace::GcTrace for JsonRecord {
         // Like Drop below, tracing must not use one native frame per nesting level.
         let mut pending = vec![self];
         while let Some(record) = pending.pop() {
+            sink.value(record.parsed_value());
             match record {
-                JsonRecord::Prim(_source, parsed) => sink.value(parsed),
-                JsonRecord::Arr(children) => pending.extend(children),
-                JsonRecord::Obj(entries) => {
+                JsonRecord::Prim(_source, _parsed) => {}
+                JsonRecord::Arr(children, _parsed) => pending.extend(children),
+                JsonRecord::Obj(entries, _parsed) => {
                     pending.extend(entries.iter().map(|(_key, child)| child));
                 }
             }
@@ -1038,11 +1040,17 @@ impl crate::gc_trace::GcTrace for JsonRecord {
 }
 
 impl JsonRecord {
+    fn parsed_value(&self) -> &Value {
+        match self {
+            Self::Prim(_, parsed) | Self::Arr(_, parsed) | Self::Obj(_, parsed) => parsed,
+        }
+    }
+
     fn take_children(&mut self, out: &mut Vec<JsonRecord>) {
         match self {
             JsonRecord::Prim(..) => {}
-            JsonRecord::Arr(items) => out.append(items),
-            JsonRecord::Obj(entries) => out.extend(entries.drain(..).map(|(_, record)| record)),
+            JsonRecord::Arr(items, _) => out.append(items),
+            JsonRecord::Obj(entries, _) => out.extend(entries.drain(..).map(|(_, record)| record)),
         }
     }
 }
@@ -1078,7 +1086,8 @@ fn json_parse_recorded(
             json_skip_ws(input, pos);
             if input.get(*pos) == Some('}') {
                 *pos += 1;
-                return Ok((Value::Obj(obj), JsonRecord::Obj(rec)));
+                let parsed = Value::Obj(obj);
+                return Ok((parsed, JsonRecord::Obj(rec, parsed)));
             }
             loop {
                 json_skip_ws(input, pos);
@@ -1109,7 +1118,8 @@ fn json_parse_recorded(
                     }
                 }
             }
-            Ok((Value::Obj(obj), JsonRecord::Obj(rec)))
+            let parsed = Value::Obj(obj);
+            Ok((parsed, JsonRecord::Obj(rec, parsed)))
         }
         '[' => {
             *pos += 1;
@@ -1118,7 +1128,8 @@ fn json_parse_recorded(
             json_skip_ws(input, pos);
             if input.get(*pos) == Some(']') {
                 *pos += 1;
-                return Ok((i.make_array(items), JsonRecord::Arr(rec)));
+                let parsed = i.make_array(items);
+                return Ok((parsed, JsonRecord::Arr(rec, parsed)));
             }
             loop {
                 let (v, vr) = nested(i, |i| json_parse_recorded(i, input, pos))?;
@@ -1138,7 +1149,8 @@ fn json_parse_recorded(
                     }
                 }
             }
-            Ok((i.make_array(items), JsonRecord::Arr(rec)))
+            let parsed = i.make_array(items);
+            Ok((parsed, JsonRecord::Arr(rec, parsed)))
         }
         _ => {
             let start = *pos;
@@ -1625,6 +1637,51 @@ mod tests {
         }
     }
 
+    #[test]
+    fn json_reviver_uses_source_only_with_matching_ancestors() {
+        let source = r#"(function() {
+            function check(text, replace, expected) {
+                var sources = [];
+                JSON.parse(text, function(k, v, c) {
+                    if (k === 'change') replace(this);
+                    if (k === 'q' || k === '0')
+                        sources.push(Object.hasOwn(c, 'source') ? c.source : null);
+                    return v;
+                });
+                if (JSON.stringify(sources) !== JSON.stringify(expected))
+                    throw new Error('wrong reviver source: ' + JSON.stringify(sources));
+            }
+            check('{"change":0,"later":{"q":1.0}}', function(root) {
+                root.later = {q:1};
+            }, [null]);
+            check('{"change":0,"later":[1.0]}', function(root) {
+                root.later = [1];
+            }, [null]);
+            check('{"change":0,"later":{"q":1.0}}', function(root) {
+                root.later = new Proxy(root.later, {});
+            }, [null]);
+            check('{"change":0,"later":{"old":{"q":1.00},"other":{"q":1e0}}}', function(root) {
+                root.later.other = {q:1};
+            }, ['1.00', null]);
+            var gets = 0;
+            check('{"change":0,"later":{"q":1.00}}', function(root) {
+                var original = root.later;
+                Object.defineProperty(root, 'later', {
+                    get: function() { gets++; return original; },
+                    enumerable: true, configurable: true
+                });
+            }, ['1.00']);
+            if (gets !== 1) throw new Error('Get count');
+            return 'ok';
+        })()"#;
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut engine = Engine::new();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(0);
+            assert_eq!(eval(&mut engine, source), "ok", "{tier:?}");
+        }
+    }
+
     fn watch_record_strings(record: &JsonRecord) -> Vec<WeakRef> {
         // Independent of GcTrace: an omitted trace arm must not omit its own witnesses.
         let mut watched = Vec::new();
@@ -1636,8 +1693,8 @@ mod tests {
                         watched.push(WeakRef::to(string.cell_word() as usize));
                     }
                 }
-                JsonRecord::Arr(children) => pending.extend(children),
-                JsonRecord::Obj(entries) => {
+                JsonRecord::Arr(children, _) => pending.extend(children),
+                JsonRecord::Obj(entries, _) => {
                     pending.extend(entries.iter().map(|(_key, child)| child));
                 }
             }
@@ -1700,6 +1757,47 @@ mod tests {
     }
 
     #[test]
+    fn json_record_precisely_roots_detached_containers_until_drop() {
+        let mut engine = Engine::new();
+        let interp = &mut engine.interp;
+        interp.activate_gc_heap();
+        interp.gc_heap.core.borrow_mut().set_retention_tracing(true);
+        let text = br#"{"object":{},"array":[]}"#;
+        let mut position = 0;
+        let (root, record) = json_parse_recorded(interp, JsonInput::Bytes(text), &mut position)
+            .unwrap_or_else(|_| panic!("recorded fixture parses"));
+        let root = root.as_obj().unwrap();
+        let JsonRecord::Obj(entries, _) = &record else {
+            panic!("expected a recorded object");
+        };
+        let watched: Vec<_> = entries
+            .iter()
+            .map(|(key, child)| {
+                let parsed = child.parsed_value().as_obj().unwrap();
+                root.borrow_mut().props.remove(key.as_str());
+                WeakRef::to(Gc::as_ptr(&parsed) as usize)
+            })
+            .collect();
+        assert_eq!(watched.len(), 2);
+        let record = Rooted::new(record);
+        for kind in [CollectionKind::Minor, CollectionKind::Major] {
+            interp.gc_collect_precise_for_test(kind);
+            let core = interp.gc_heap.core.borrow();
+            for weak in &watched {
+                let address = weak.live_ptr().expect("the original container stays live");
+                assert!(core.owns_cell(address, interp.gc_heap.object_desc));
+                assert!(matches!(
+                    core.retention_path(address).first(),
+                    Some((_, _, MarkSource::Root))
+                ));
+            }
+        }
+        drop(record);
+        interp.gc_collect_precise_for_test(CollectionKind::Major);
+        assert!(watched.iter().all(|weak| weak.live_ptr().is_none()));
+    }
+
+    #[test]
     fn json_record_deep_trace_and_drop_are_iterative() {
         std::thread::Builder::new()
             .name("deep-json-record".to_owned())
@@ -1717,9 +1815,9 @@ mod tests {
                 let mut record = JsonRecord::Prim("a Rust source token".to_owned(), parsed);
                 for depth in 0..50_000 {
                     record = if depth & 1 == 0 {
-                        JsonRecord::Arr(vec![record])
+                        JsonRecord::Arr(vec![record], Value::Undefined)
                     } else {
-                        JsonRecord::Obj(vec![(String::new(), record)])
+                        JsonRecord::Obj(vec![(String::new(), record)], Value::Undefined)
                     };
                 }
                 check_precise_record(&mut engine, record, 1);
