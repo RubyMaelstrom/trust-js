@@ -833,9 +833,9 @@ fn view(words: &impl FeedbackWords, pc: usize) -> SiteView {
 }
 
 /// The snapshot `raw` and `view` give decoded both ways, from the copy and from the live chunk,
-/// which must agree (debug builds, at every compile's preparation; P3 stage 2, step 16): the copy
-/// holds every word the decode reads (`bytecode::feedback_read`'s doc).
-#[cfg(debug_assertions)]
+/// which must agree in snapshot tests and at every compile's preparation in debug builds
+/// (P3 stage 2, step 16): the copy holds every word the decode reads (`bytecode::feedback_read`'s doc).
+#[cfg(any(test, debug_assertions))]
 #[cfg_attr(
     not(all(
         target_arch = "aarch64",

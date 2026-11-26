@@ -769,6 +769,7 @@ fn collect_here(i: &mut Interp) {
 #[inline(never)]
 fn return_round(i: &mut Interp, occupied: bool, alias: bool) {
     use crate::bytecode::jit_return;
+    use crate::gc_core::CollectionKind;
     let mut ctx = return_context();
     // The operand word lives on the Rust heap, unregistered: once `jit_return` has moved it into
     // `ret`, only `ret` can keep the result alive.
@@ -801,6 +802,7 @@ fn return_round(i: &mut Interp, occupied: bool, alias: bool) {
         "{round}"
     );
     if let Some(old) = old.filter(|_| !alias) {
+        i.gc_collect_precise_for_test(CollectionKind::Major);
         assert_eq!(
             weak_marker(&i.gc_heap, &old),
             'D',
@@ -812,7 +814,7 @@ fn return_round(i: &mut Interp, occupied: bool, alias: bool) {
     // SAFETY: a bare return reads no operand.
     assert_eq!(unsafe { jit_return(&mut ctx, 0, unused) }, unused);
     assert!(ctx.ret.is_undefined());
-    collect_here(i);
+    i.gc_collect_precise_for_test(CollectionKind::Major);
     assert_eq!(
         weak_marker(&i.gc_heap, &returned),
         'D',
@@ -826,9 +828,10 @@ fn return_round(i: &mut Interp, occupied: bool, alias: bool) {
 /// context registered as a Rust entry's activation (`gc_trace::enter_jit_frame`): no program
 /// collects while `ret` is occupied, since the finish stub moves the result out first (see (3)).
 /// `jit_return` moves the operand into `ret`, whether `ret` was empty, held another object (the
-/// displaced result) or the same one (an alias). A collection then finds the result marked by
-/// `ret`, a root, and the displaced result dead, while the context is still registered; after a
-/// bare return, which empties `ret`, the result is collectable too.
+/// displaced result) or the same one (an alias). An ordinary collection finds the result marked
+/// by `ret`, a root. Precise collections still trace the registered context and check that a
+/// displaced result and a result cleared by a bare return are both dead. Stale words in live
+/// Rust frames can retain either result during a conservative scan.
 #[test]
 fn context_return_slot_is_a_root() {
     let mut engine = jit_engine(0);
