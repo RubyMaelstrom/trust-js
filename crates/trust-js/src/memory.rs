@@ -1626,6 +1626,12 @@ fn scan_realm(
                     .len()
                     .saturating_mul(size_of::<(String, crate::modules::ModuleRec)>()),
             )
+            .saturating_add(
+                interp
+                    .prepared_modules
+                    .len()
+                    .saturating_mul(size_of::<(String, crate::modules::PreparedModule)>()),
+            )
             .saturating_add(interp.module_ns.len().saturating_mul(size_of::<(
                 usize,
                 crate::fasthash::FastMap<String, crate::modules::NsBinding>,
@@ -1639,6 +1645,12 @@ fn scan_realm(
         totals.interpreter_side_tables.add(
             key.capacity()
                 .saturating_add(record.scan_retained_memory(visitor)),
+        );
+    }
+    for (key, prepared) in &interp.prepared_modules {
+        totals.interpreter_side_tables.add(
+            key.capacity()
+                .saturating_add(prepared.scan_retained_memory(visitor)),
         );
     }
     totals.interpreter_side_tables.add(
@@ -1682,7 +1694,10 @@ fn scan_realm(
             );
         }
     }
-    if !interp.modules.is_empty() || !interp.module_recs.is_empty() || !interp.module_ns.is_empty()
+    if !interp.modules.is_empty()
+        || !interp.module_recs.is_empty()
+        || !interp.prepared_modules.is_empty()
+        || !interp.module_ns.is_empty()
     {
         totals
             .interpreter_side_tables

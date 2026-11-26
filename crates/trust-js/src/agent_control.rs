@@ -511,6 +511,9 @@ impl Interp {
                 target
                     .module_recs
                     .retain(|key, _| !crate::modules::module_key_has_authority(key, id, authority));
+                target
+                    .prepared_modules
+                    .retain(|key, _| !crate::modules::module_key_has_authority(key, id, authority));
                 let cancelled: Vec<_> = target
                     .routed_imports
                     .iter()

@@ -158,6 +158,44 @@ pub(crate) struct ModuleRec {
     cycle_root: Option<String>,
 }
 
+/// The parse result of an HTML modulepreload, before LoadRequestedModules runs.
+#[cfg_attr(not(feature = "embed"), allow(dead_code))]
+pub(crate) enum PreparedModule {
+    Source(Rc<Vec<Stmt>>, Rc<crate::stack_trace::ScriptSource>),
+    Error(String, Value),
+}
+
+impl PreparedModule {
+    fn text(&self) -> &str {
+        match self {
+            Self::Source(_, source) => source.text(),
+            Self::Error(text, _) => text,
+        }
+    }
+
+    pub(crate) fn scan_retained_memory(&self, visitor: &mut crate::memory::Visitor) -> usize {
+        match self {
+            Self::Source(body, source) => {
+                visitor.stmt_body(body);
+                visitor.script_source(source);
+                0
+            }
+            Self::Error(text, error) => {
+                visitor.value(error);
+                text.capacity()
+            }
+        }
+    }
+}
+
+impl crate::gc_trace::GcTrace for PreparedModule {
+    fn trace_gc(&self, sink: &mut dyn crate::gc_trace::GcSink) {
+        if let Self::Error(_, error) = self {
+            error.trace_gc(sink);
+        }
+    }
+}
+
 /// Heap-owned execution context for the AsyncBlock started by Source Text Module
 /// ExecuteModule. The bytecode continuation owns every suspended stack/handler/resource frame;
 /// this thin wrapper performs the module-record completion algorithms when that context ends.
@@ -483,6 +521,39 @@ impl Interp {
 
     // --- Parse phase --------------------------------------------------------------------------
 
+    #[cfg(feature = "embed")]
+    pub(crate) fn prepare_module_source(&mut self, key: &str, base: &str, src: &str) {
+        let authority = self.default_load_authority();
+        if !self.authority_is_live(authority) {
+            return;
+        }
+        let key = authority_module_key(self.realm_id, authority, key);
+        if self.module_recs.contains_key(&key) || self.prepared_modules.contains_key(&key) {
+            return;
+        }
+        // Bound eagerly retained ASTs. Module creation can also parse on demand, as it does
+        // for an ordinary import. Pending jobs and evaluated records own their own state.
+        let retained_bytes: usize = self.prepared_modules.values().map(|m| m.text().len()).sum();
+        if self.prepared_modules.len() >= 256
+            || retained_bytes.saturating_add(src.len()) > 32 * 1024 * 1024
+        {
+            return;
+        }
+        let origin = crate::stack_trace::SourceOrigin::new(base);
+        let text = crate::jstr::from_text(src);
+        let prepared = match crate::parser::parse_module_from(&text, Some(&origin)) {
+            Ok((body, source)) => {
+                source.set_referrer(Rc::from(base));
+                PreparedModule::Source(Rc::new(body), source)
+            }
+            Err(error) => PreparedModule::Error(
+                text.into_owned(),
+                self.make_error("SyntaxError", error.message),
+            ),
+        };
+        self.prepared_modules.insert(key, prepared);
+    }
+
     /// Parse and register a complete requested-module graph as one loading operation.
     ///
     /// ECMA-262 `LoadRequestedModules` only makes a graph linkable after every requested module
@@ -501,6 +572,9 @@ impl Interp {
         if result.is_err() {
             self.module_recs.retain(|key, _| existing.contains(key));
             self.modules.retain(|key, _| existing.contains(key));
+        } else if !self.prepared_modules.is_empty() {
+            self.prepared_modules
+                .retain(|key, _| !self.module_recs.contains_key(key));
         }
         result
     }
@@ -525,13 +599,30 @@ impl Interp {
         };
         // Module source text comes from the host (its loaders and entry points): Rust text, in
         // which a character of the engine's lone-surrogate range is a real character.
-        let origin = crate::stack_trace::SourceOrigin::new(module_map_url(key));
-        let (body, source) =
-            crate::parser::parse_module_from(&crate::jstr::from_text(&src), Some(&origin))
-                .map_err(|e| self.throw("SyntaxError", e.message))?;
-        // The Module Record is the ScriptOrModule of its code; it refers by its URL.
-        source.set_referrer(Rc::from(module_meta_url(key)));
-        let body = Rc::new(body);
+        let text = crate::jstr::from_text(&src);
+        let prepared = self
+            .prepared_modules
+            .get(key)
+            .filter(|prepared| default_export.is_none() && prepared.text() == text);
+        let (body, source) = match prepared {
+            Some(PreparedModule::Source(body, source)) => (body.clone(), source.clone()),
+            Some(PreparedModule::Error(_, error)) => return Err(Abrupt::Throw(*error)),
+            None => {
+                let origin = crate::stack_trace::SourceOrigin::new(module_map_url(key));
+                let (body, source) = crate::parser::parse_module_from(&text, Some(&origin))
+                    .map_err(|e| self.throw("SyntaxError", e.message))?;
+                // The Module Record is the ScriptOrModule of its code; it refers by its URL.
+                source.set_referrer(Rc::from(module_meta_url(key)));
+                (Rc::new(body), source)
+            }
+        };
+        let referrer = if prepared.is_some() {
+            source
+                .referrer()
+                .map_or(module_map_url(key), |url| url.as_ref())
+        } else {
+            module_map_url(key)
+        };
 
         // Resolve every dependency specifier to a canonical key up front (fetching its source), so
         // the export tables can name dependencies by key. Duplicate specifiers resolve once.
@@ -572,7 +663,7 @@ impl Interp {
                 resolved.insert(map_key, spec);
                 continue;
             }
-            let (canon, dsrc) = self.fetch_module(&spec, key, attr_type.as_deref())?;
+            let (canon, dsrc) = self.fetch_module(&spec, referrer, attr_type.as_deref())?;
             // A `with { type: ... }` dependency is a synthetic module (JSON/text/bytes) — keyed
             // separately from any ordinary module of the same file.
             let canon = match attr_type.as_deref() {
@@ -600,7 +691,7 @@ impl Interp {
         let ns_obj = Object::new(None);
         let ns = Value::Obj(ns_obj);
         self.modules.insert(key.to_string(), ns);
-        let meta = self.build_import_meta(key);
+        let meta = self.build_import_meta(referrer);
         // `import.meta` resolves lexically: a function exported from this module keeps seeing
         // this module's object no matter who calls it.
         crate::eval::bind(&env, "%importmeta%", meta);

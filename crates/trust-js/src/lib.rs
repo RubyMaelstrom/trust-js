@@ -1020,6 +1020,17 @@ impl Engine {
         self.interp.import_base = base.to_string();
     }
 
+    /// Create a JavaScript module script for an embedder that already performed the authoritative
+    /// fetch (HTML's fetch a single module script). `key` is the request URL. `base` is the response
+    /// URL, which relative imports and `import.meta.url` observe. No resolution, linking, or
+    /// evaluation happens here. A syntax error belongs to the module script and is thrown only
+    /// when it is subsequently loaded.
+    #[cfg(feature = "embed")]
+    pub fn prepare_module_source(&mut self, key: &str, base: &str, source: &str) {
+        self.interp.activate_gc_heap();
+        self.interp.prepare_module_source(key, base, source);
+    }
+
     /// Evaluate `src` as an ES module identified by `key`. `loader(specifier, referrer)` resolves an
     /// imported specifier to its `(canonical_key, source)`; it is consulted for every dependency.
     pub fn eval_module(
@@ -2038,6 +2049,70 @@ mod iterator_result_tests;
 mod module_host_context_tests {
     use super::*;
     use crate::bytecode::Tier;
+
+    #[test]
+    fn module_preparation_defers_loading_and_uses_the_response_url() {
+        use std::{cell::RefCell, rc::Rc};
+
+        let mut engine = Engine::new();
+        let key = "https://test.invalid/request";
+        let base = "https://test.invalid/redirected/entry.js";
+        let src = "import { value } from './dep.js'; globalThis.executed = value; export default import.meta.url;";
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let captured = requests.clone();
+        engine.set_module_loader(move |specifier, referrer| {
+            captured
+                .borrow_mut()
+                .push((specifier.to_owned(), referrer.to_owned()));
+            match specifier {
+                "entry" => Some((key.into(), src.into())),
+                "./dep.js" => Some((
+                    "https://test.invalid/redirected/dep.js".into(),
+                    "export const value = 42;".into(),
+                )),
+                _ => None,
+            }
+        });
+        engine.set_host_job_context(17);
+        engine.prepare_module_source(key, base, src);
+        assert!(requests.borrow().is_empty());
+        assert!(
+            matches!(engine.eval("typeof executed", false), Ok(Completion::Value(v)) if v == "undefined")
+        );
+        engine.eval("import('entry').then(a => import('entry').then(b => globalThis.result = [a === b, executed, a.default].join('|')))", false).unwrap();
+        assert!(
+            matches!(engine.eval("result", false), Ok(Completion::Value(v)) if v == format!("true|42|{base}"))
+        );
+        assert_eq!(requests.borrow()[1], ("./dep.js".into(), base.into()));
+        assert!(engine.interp.prepared_modules.is_empty());
+    }
+
+    #[test]
+    fn module_preparation_retains_one_syntax_error_in_its_own_context() {
+        let mut engine = Engine::new();
+        let src = "export default =";
+        let key = "https://test.invalid/error.js";
+        engine.set_module_loader(move |_, _| Some((key.into(), src.into())));
+        engine.set_host_job_context(17);
+        engine.prepare_module_source(key, key, src);
+        engine.collect_garbage_at_idle();
+        engine
+            .eval("import('bad').catch(e => globalThis.first = e)", false)
+            .unwrap();
+        engine.collect_garbage_at_idle();
+        engine.eval("import('bad').catch(e => globalThis.same = e === first && e instanceof SyntaxError)", false).unwrap();
+        assert!(matches!(engine.eval("same", false), Ok(Completion::Value(v)) if v == "true"));
+        engine.set_host_job_context(23);
+        engine
+            .eval(
+                "import('bad').catch(e => globalThis.same = e === first)",
+                false,
+            )
+            .unwrap();
+        assert!(matches!(engine.eval("same", false), Ok(Completion::Value(v)) if v == "false"));
+        assert!(engine.release_host_job_context(17));
+        assert!(engine.interp.prepared_modules.is_empty());
+    }
     #[test]
     fn asynchronous_module_hook_receives_initiating_host_context() {
         use std::{cell::RefCell, rc::Rc};

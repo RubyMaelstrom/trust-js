@@ -5198,6 +5198,8 @@ pub struct Interp {
     /// Full module records (parsed body, environment, resolved export tables, evaluation status),
     /// keyed by canonical specifier. Drives the two-phase Instantiate/Evaluate module linking.
     pub(crate) module_recs: std::collections::HashMap<String, crate::modules::ModuleRec>,
+    /// Parse results for the current settings object's fetched, unevaluated module scripts.
+    pub(crate) prepared_modules: std::collections::HashMap<String, crate::modules::PreparedModule>,
     /// Host module loader: `(specifier, referrer, attr_type)` → `(canonical_key, source)`.
     /// `attr_type` is the import's `with { type: ... }` attribute — an attribute-aware host
     /// returns RAW file contents for `json`/`text`/`bytes` (binary latin-1-decoded, one char per
@@ -5529,6 +5531,7 @@ interp_memory_inventory! {
     import_base => "measured",
     modules => "measured",
     module_recs => "measured",
+    prepared_modules => "measured",
     module_loader => "external",
     dynamic_module_loader => "external",
     routed_imports => "measured",
@@ -5599,9 +5602,7 @@ interp_memory_inventory! {
 #[cfg(test)]
 #[test]
 fn interp_managed_memory_inventory_is_exhaustive_and_classified() {
-    use std::collections::HashSet;
-
-    let mut names = HashSet::new();
+    let mut names = std::collections::HashSet::new();
     for &(name, class) in INTERP_MEMORY_INVENTORY {
         assert!(
             names.insert(name),
@@ -5615,7 +5616,9 @@ fn interp_managed_memory_inventory_is_exhaustive_and_classified() {
             "invalid Interp memory classification for {name}: {class}"
         );
     }
-    assert_eq!(names.len(), 149);
+    assert_eq!(names.len(), 150);
+    assert!(INTERP_MEMORY_INVENTORY.contains(&("prepared_modules", "measured")));
+
     assert!(
         INTERP_MEMORY_INVENTORY
             .iter()
@@ -7406,6 +7409,7 @@ impl Interp {
             import_base: String::new(),
             modules: Default::default(),
             module_recs: Default::default(),
+            prepared_modules: Default::default(),
             module_loader: None,
             dynamic_module_loader: None,
             routed_imports: Default::default(),
@@ -14742,6 +14746,7 @@ impl Interp {
             import_base: _,
             modules: _,
             module_recs: _,
+            prepared_modules: _,
             module_loader: _,
             dynamic_module_loader: _,
             routed_imports,

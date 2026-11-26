@@ -2353,6 +2353,7 @@ impl Interp {
             import_base: _,
             modules,
             module_recs,
+            prepared_modules,
             module_loader: _,
             dynamic_module_loader: _,
             routed_imports: _,   // conditional owner-keyed importValue bridge
@@ -2486,6 +2487,7 @@ impl Interp {
         import_meta.trace_gc(sink);
         modules.trace_gc(sink);
         module_recs.trace_gc(sink);
+        prepared_modules.trace_gc(sink);
         new_target.trace_gc(sink);
         pending_new_target.trace_gc(sink);
         ctor_caller_realm.trace_gc(sink);
