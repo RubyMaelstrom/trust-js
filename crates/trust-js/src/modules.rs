@@ -140,7 +140,7 @@ pub(crate) struct ModuleRec {
     meta: Value,
     /// Dependency keys in source order (drives depth-first evaluation).
     dep_keys: Vec<String>,
-    /// Specifier → resolved canonical key, for this module's own import/export-from clauses.
+    /// Module request key → resolved canonical key, for this module's own imports and exports.
     resolved: HashMap<String, String>,
     /// `export name → local name` for names declared/defined in this module.
     local_exports: HashMap<String, String>,
@@ -2767,7 +2767,7 @@ struct ExportTables {
     stars: Vec<String>,
 }
 
-/// Build a module's export/import tables from its parsed body and resolved specifier→key map.
+/// Build a module's export/import tables from its parsed body and resolved module requests.
 fn build_export_tables(body: &[Stmt], resolved: &HashMap<String, String>) -> ExportTables {
     let mut local_exports: HashMap<String, String> = HashMap::new();
     let mut imports: HashMap<String, ImportOrigin> = HashMap::new();
@@ -2784,7 +2784,9 @@ fn build_export_tables(body: &[Stmt], resolved: &HashMap<String, String>) -> Exp
     for stmt in body {
         match stmt {
             Stmt::Import(decl) => {
-                let dep = key_of(&decl.source);
+                // ECMA-262 ParseModule preserves the full ModuleRequest when re-exporting
+                // an imported local. GetImportedModule matches the specifier and attributes.
+                let dep = key_of(&dep_map_key(&decl.source, decl.attr_type.as_deref()));
                 for spec in &decl.specs {
                     match spec {
                         ImportSpec::Namespace(local) => {

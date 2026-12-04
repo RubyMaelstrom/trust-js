@@ -28642,6 +28642,50 @@ fn import_json_attr_distinct_from_plain_import() {
     }
 }
 
+#[test]
+fn reexport_json_import_retains_module_request_type() {
+    for also_import_plain in [false, true] {
+        let plain_import = if also_import_plain {
+            "import '/data';"
+        } else {
+            ""
+        };
+        let reexport = format!(
+            "import data, * as namespace from '/data' with {{ type: 'json' }};
+             {plain_import}
+             export {{ data, namespace }};"
+        );
+        let mut engine = Engine::new();
+        let completion = engine
+            .eval_module_attrs(
+                r#"
+                import original from '/data' with { type: 'json' };
+                import { data, namespace } from '/reexport.js';
+                globalThis.result = [data === original, namespace.default === original, data.kind];
+                "#,
+                "/main.js",
+                move |spec, _, attr| {
+                    let source = match (spec, attr) {
+                        ("/reexport.js", None) => reexport.as_str(),
+                        ("/data", Some("json")) => r#"{"kind":"json"}"#,
+                        ("/data", None) => "export default { kind: 'javascript' };",
+                        _ => return None,
+                    };
+                    Some((spec.to_string(), source.to_string()))
+                },
+            )
+            .expect("parse");
+        if let Completion::Throw { name, message } = completion {
+            panic!("re-export threw {name}: {message}");
+        }
+        assert_eq!(
+            run_in(&mut engine, "globalThis.result.join('|')"),
+            "true|true|json",
+            "also_import_plain={also_import_plain}",
+        );
+    }
+}
+
 /// JSON, text and bytes modules are synthetic modules whose default export the engine makes
 /// itself (ECMA-262 ParseJSONModule, CreateDefaultExportSyntheticModule): a page that replaced
 /// `JSON.parse`, `Uint8Array` or `ArrayBuffer.prototype.sliceToImmutable` does not change them.
