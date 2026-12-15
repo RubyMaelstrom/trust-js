@@ -3964,11 +3964,17 @@ impl Drop for Chunk {
     }
 }
 
+#[derive(Clone, Copy)]
+struct OsrEnvironment {
+    handler: u32,
+    scope: u32,
+}
+
 struct FunctionOsrEntry {
     site: usize,
     pc: usize,
     bindings: Vec<(Rc<str>, u16, u16)>,
-    environment_handlers: Vec<usize>,
+    environment_handlers: Vec<OsrEnvironment>,
 }
 
 /// A constant array-literal site's elements, and from its first execution the block every copy
@@ -4731,7 +4737,7 @@ impl Chunk {
                 entry.bindings.capacity() * std::mem::size_of::<(Rc<str>, u16, u16)>(),
             );
             bytes = bytes.saturating_add(
-                entry.environment_handlers.capacity() * std::mem::size_of::<usize>(),
+                entry.environment_handlers.capacity() * std::mem::size_of::<OsrEnvironment>(),
             );
             for (name, _, _) in &entry.bindings {
                 visitor.rc_str(name);
@@ -11795,7 +11801,7 @@ struct Compiler {
     function_osr_sites: Vec<usize>,
     function_osr_entries: Vec<FunctionOsrEntry>,
     pending_function_osr_site: Option<usize>,
-    function_osr_environment_handlers: Vec<usize>,
+    function_osr_environment_handlers: Vec<OsrEnvironment>,
     /// The compiled function's strictness (carried into ops whose runtime behavior forks on it).
     strict: bool,
     /// Generator/async chunks use the VM as their resumable execution context, not merely as an
@@ -17139,12 +17145,15 @@ impl Compiler {
     fn environment_scope(
         &mut self,
         compile_body: impl FnOnce(&mut Compiler) -> CResult,
-        _scope: u32,
+        scope: u32,
     ) -> CResult {
         let push = self.emit(Op::PushFinally(0, 0, 0, 0, 0));
         self.try_depth += 1;
         self.finally_depths.push(self.try_depth);
-        self.function_osr_environment_handlers.push(push);
+        self.function_osr_environment_handlers.push(OsrEnvironment {
+            handler: push as u32,
+            scope,
+        });
 
         // The body runs under the record just pushed (static name addresses count it).
         self.runtime_depth += 1;
@@ -19562,6 +19571,53 @@ pub fn run(
     run_inner(i, chunk, env, this_val, args, None)
 }
 
+impl FunctionOsrEntry {
+    /// The tree-walker creates records even for scopes the compiler promotes
+    /// entirely to slots. PopEnv and CreatePerIterationEnvironment (ECMA-262
+    /// §14.7.4.4) need the innermost *retained* record. Uncaptured slot
+    /// values are still seeded separately from the complete parked chain.
+    fn running_environment(
+        &self,
+        chunk: &Chunk,
+        mut live: Env,
+        activation: Env,
+        base: Env,
+    ) -> Option<Env> {
+        if self.environment_handlers.is_empty() {
+            return Some(base);
+        }
+        let mut retained = None;
+        for handler in self.environment_handlers.iter().rev() {
+            let scope = &chunk.lexical_scopes[handler.scope as usize];
+            loop {
+                if Env::ptr_eq(&live, &activation) {
+                    return None;
+                }
+                let record = live.borrow();
+                let parent = record.parent?;
+                let matches = scope
+                    .bindings
+                    .iter()
+                    .all(|b| record.vars.get_atom(b.name).is_some());
+                drop(record);
+                if matches {
+                    retained.get_or_insert(live);
+                    live = parent;
+                    break;
+                }
+                // We can skip leading slot-only scopes. A gap farther out
+                // cannot be spliced out of a closure's live chain. Leave
+                // that loop to the compiled fragment instead.
+                if retained.is_some() {
+                    return None;
+                }
+                live = parent;
+            }
+        }
+        retained.filter(|_| Env::ptr_eq(&live, &activation))
+    }
+}
+
 /// Move a cold ordinary function's already-instantiated AST activation into its whole
 /// bytecode continuation, at a settled loop header of [`function_osr_sites`]: its outer
 /// parameter binding, hoisting, prefix effects and lexical initialization must never run a
@@ -19709,18 +19765,18 @@ pub(crate) fn try_function_osr(
             return Ok(None);
         }
     }
-    // Decision 21: the chunk's static name addresses count records from the running
-    // environment. Enter only where the parked frame's records are the ones its code counts.
+    let cap_env = if chunk.makes_env() || chunk.prepared_entry {
+        activation
+    } else {
+        closure
+    };
+    let Some(mut env) = entry.running_environment(chunk, *live_env, activation, cap_env) else {
+        return Ok(None);
+    };
+    // Decision 21: static name addresses must reach the same closure after
+    // the retained records and the chunk's entry depth.
     if let Some(depth) = chunk.static_entry_depth {
-        let mut record = if entry.environment_handlers.is_empty() {
-            if chunk.makes_env() || chunk.prepared_entry {
-                activation
-            } else {
-                closure
-            }
-        } else {
-            *live_env
-        };
+        let mut record = env;
         for _ in 0..usize::from(depth) + entry.environment_handlers.len() {
             let parent = record.borrow().parent;
             match parent {
@@ -19769,23 +19825,13 @@ pub(crate) fn try_function_osr(
     for (slot, value) in initial {
         slots.write_value(slot as usize, value);
     }
-    let cap_env = if chunk.makes_env() || chunk.prepared_entry {
-        activation
-    } else {
-        closure
-    };
-    let mut env = if !entry.environment_handlers.is_empty() {
-        *live_env
-    } else {
-        cap_env
-    };
     let mut pc = entry.pc;
     let mut handlers = entry
         .environment_handlers
         .iter()
-        .map(|&pc| {
+        .map(|handler| {
             let Op::PushFinally(throw_pc, return_pc, bare_return_pc, resume_return_pc, jump_pc) =
-                chunk.ops[pc]
+                chunk.ops[handler.handler as usize]
             else {
                 unreachable!("function OSR environment handler must name its cleanup pad")
             };

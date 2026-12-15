@@ -156,6 +156,45 @@ fn nested_short_loops_spend_their_functions_budget_in_one_call() {
 }
 
 #[test]
+fn transfer_inside_slot_only_loop_keeps_captured_outer_iterations() {
+    // The interpreter has records for k, marker and j. Compiled code needs
+    // only k's record, including after it reaches the outer increment.
+    check(
+        r#"function read() {
+            var seen = [], total = 0;
+            for (let k = 0, step = 1; k < 3; k += step) {
+                seen.push(() => k);
+                let marker = k + 1;
+                for (let j = 0; j < 3000; j++) total += marker;
+            }
+            return seen.map(f => f()).join(',') + ':' + total;
+        }
+        read();"#,
+        "0,1,2:18000",
+        true,
+    );
+}
+
+#[test]
+fn transfer_preserves_slot_only_gap_between_captured_scopes() {
+    check_fragment(
+        r#"function read() {
+            var seen = [];
+            for (let outer = 1; outer < 3; outer++) {
+                let offset = outer * 2;
+                for (let j = 0; j < 3000; j++) {
+                    if (j % 1000 === 0) seen.push(() => outer + j);
+                    offset++;
+                }
+                return seen.map(f => f()).join(',') + ':' + offset;
+            }
+        }
+        read();"#,
+        "1,1001,2001:3002",
+    );
+}
+
+#[test]
 fn nested_loop_frames_keep_scopes_captures_labels_and_iterations_across_transfer() {
     // Each call moves its frame at a loop nested in blocks, ifs and other loops: the bindings
     // seeded through the parked lexical chain (shadowed, in their dead zone, captured by
