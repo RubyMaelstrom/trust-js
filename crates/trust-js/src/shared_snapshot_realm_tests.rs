@@ -796,3 +796,60 @@ fn a_dropped_realm_that_ran_the_last_regexp_is_collected() {
         );
     }
 }
+
+/// A string (ECMA-262 #sec-ecmascript-language-types-string-type) carries no
+/// Realm identity. Its presence in a pending RegExp match is a one-way edge.
+/// Several child Windows may, for example, have matched the very same URL.
+#[test]
+fn a_shared_regexp_subject_keeps_no_retired_realms() {
+    for tier in TIERS {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        let it = &mut *engine.interp;
+        assert_eq!(
+            eval_string(it, "var subject = 'a'.repeat(128) + 'tail'; subject.length"),
+            "132"
+        );
+        for _ in 0..3 {
+            let retired = crate::gc_test::in_frame(|| {
+                let child = it.create_realm();
+                let window = Box::new(crate::value::Gc::downgrade(&child.as_obj().unwrap()));
+                let shared = it
+                    .get_member_key(&Value::Obj(it.global), "subject")
+                    .ok()
+                    .unwrap();
+                in_realm(it, &child, |it| {
+                    set_global(it, "input", shared);
+                    assert_eq!(eval_string(it, "/(tail)$/.test(input)"), "true");
+                });
+                window
+            });
+            it.gc_collect();
+            assert!(
+                !crate::gc_test::alive(&*retired),
+                "{tier:?}: the subject retained the matching Realm"
+            );
+        }
+        // The forward edge matters too: the lazy match of a live Realm
+        // can be the only remaining owner of a dynamically built subject.
+        crate::gc_test::in_frame(|| {
+            let child = it.create_realm();
+            set_global(it, "live", child);
+            in_realm(it, &child, |it| {
+                assert_eq!(
+                    eval_string(it, "/(z+)$/.test('a'.repeat(129) + 'zz')"),
+                    "true"
+                );
+            });
+            it.gc_collect_minor();
+            it.gc_collect();
+            in_realm(it, &child, |it| {
+                assert_eq!(
+                    eval_string(it, "RegExp.$1 + ':' + RegExp.input.length"),
+                    "zz:131",
+                    "{tier:?}"
+                );
+            });
+        });
+    }
+}

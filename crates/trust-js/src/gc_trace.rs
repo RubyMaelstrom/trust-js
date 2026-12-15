@@ -578,8 +578,12 @@ impl GcTrace for crate::execution_storage::ValueStack {
 // ---------------------------------------------------------------------------------------------
 // Engine types with public fields. Each destructures exhaustively.
 
-impl GcTrace for crate::interpreter::RealmState {
-    fn trace_gc(&self, sink: &mut dyn GcSink) {
+impl crate::interpreter::RealmState {
+    /// Objects and the environment that identify this Realm (ECMA-262
+    /// #sec-code-realms). A reachable member keeps the group alive. A
+    /// primitive string, such as the subject of the last RegExp match, can
+    /// be shared by unrelated Realms and must never activate this group.
+    pub(crate) fn trace_members(&self, sink: &mut dyn GcSink) {
         let crate::interpreter::RealmState {
             global,
             global_env,
@@ -591,7 +595,7 @@ impl GcTrace for crate::interpreter::RealmState {
             array_ctor,
             string_proto,
             realm_fuses: _,
-            regexp_statics,
+            regexp_statics: _,
             number_proto,
             boolean_proto,
             symbol_proto,
@@ -616,8 +620,14 @@ impl GcTrace for crate::interpreter::RealmState {
         error_protos.trace_gc(sink);
         eval_fn.trace_gc(sink);
         extra_protos.trace_gc(sink);
-        // The Realm's pending legacy-statics match holds its subject (the program is Rust-owned).
-        if let Some(last) = regexp_statics.borrow().as_ref() {
+    }
+}
+
+impl GcTrace for crate::interpreter::RealmState {
+    fn trace_gc(&self, sink: &mut dyn GcSink) {
+        self.trace_members(sink);
+        // A live Realm owns its pending match, including the subject.
+        if let Some(last) = self.regexp_statics.borrow().as_ref() {
             last.input.trace_gc(sink);
         }
     }

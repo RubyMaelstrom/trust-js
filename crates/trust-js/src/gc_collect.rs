@@ -679,8 +679,9 @@ impl<'a> Marking<'a> {
                     realm_members.entry(global).or_default().push((index, key));
                     continue;
                 }
-                // A RealmState reports exactly its members.
-                realm.trace_gc(&mut WordSink(&mut |member| {
+                // Only the members can activate the Realm. Its other
+                // outgoing edges are traced once that happens.
+                realm.trace_members(&mut WordSink(&mut |member| {
                     realm_members
                         .entry(member as usize)
                         .or_default()
@@ -850,14 +851,14 @@ impl Marking<'_> {
             interp.check_weak_entries_closed(heap);
             interp.check_native_realms_closed(heap);
             for (&key, realm) in &interp.realms {
-                let mut members = Vec::new();
-                realm.trace_gc(&mut WordSink(&mut |word| members.push(word)));
-                if !members.iter().any(|&word| marked(word)) {
+                let mut active = false;
+                realm.trace_members(&mut WordSink(&mut |word| active |= marked(word)));
+                if !active {
                     continue;
                 }
-                for &word in &members {
+                realm.trace_gc(&mut WordSink(&mut |word| {
                     check("a Realm group with a marked member", word);
-                }
+                }));
                 for &word in self.templates.get(&(index, key)).into_iter().flatten() {
                     check(
                         "the template map of a Realm group with a marked member",
