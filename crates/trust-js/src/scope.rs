@@ -656,6 +656,10 @@ pub type IndexedLength = for<'s> fn(&Ctx<'s>, &Value<'s>) -> u32;
 /// ([`Ctx::install_live_readonly_indexed_properties`]): a native read, as [`IndexedLength`].
 pub type IndexedNames = for<'s> fn(&Ctx<'s>, &Value<'s>) -> Vec<String>;
 
+/// A pure membership query for a named-only legacy platform object.
+/// Receives the host string representation, including numeric names.
+pub type NamedMembership = for<'s> fn(&Ctx<'s>, &Value<'s>, &str) -> bool;
+
 /// Invoke a bare scoped callback at its actual declared Result signature. The caller roots
 /// the original immutable windows through the complete native boundary (including polls/tails).
 #[inline]
@@ -1199,6 +1203,35 @@ impl<'s> Ctx<'s> {
                 indexed_length(length),
                 getter.into_internal(),
                 named.map(|(names, getter)| (indexed_names(names), getter.into_internal())),
+            )
+            .map_err(Value::from_internal)
+    }
+
+    /// Install a Web IDL named-only legacy platform object with
+    /// [LegacyOverrideBuiltIns] and enumerable, read-only named properties.
+    /// Names and membership must agree. Both queries perform native reads
+    /// only, with the same constraints as [`Self::install_live_readonly_indexed_properties`].
+    pub fn install_overriding_named_properties(
+        &mut self,
+        target: &Value<'s>,
+        state: Value<'s>,
+        names: IndexedNames,
+        supported: NamedMembership,
+        getter: Value<'s>,
+    ) -> Result<(), Value<'s>> {
+        // SAFETY: as for indexed_length, the scoped references are transparent
+        // over their engine forms. The shared str and bool are identical and
+        // the query cannot leak either scoped value through the return type.
+        let membership = unsafe {
+            std::mem::transmute::<NamedMembership, fn(&Interp, &Internal, &str) -> bool>(supported)
+        };
+        self.it()
+            .install_overriding_named_properties(
+                target.as_internal(),
+                state.into_internal(),
+                indexed_names(names),
+                membership,
+                getter.into_internal(),
             )
             .map_err(Value::from_internal)
     }

@@ -714,7 +714,7 @@ fn json_serialize_object(
             let own_keys = ordinary_own_keys_ordered(i, object)?;
             for key in own_keys.into_iter().filter(|key| !Interp::is_sym_key(key)) {
                 let enumerable = if ab(i.host_indexed_own_value(object, &key))?.is_some() {
-                    crate::value::canonical_index(&key).is_some()
+                    i.host_property_enumerable(object, &key)
                 } else {
                     object
                         .borrow()

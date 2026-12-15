@@ -747,6 +747,9 @@ pub(crate) struct HostIndexedProperties {
 /// JavaScript, collect, or mutate the collection. The explicit state value is
 /// an ordinary traced edge, never an opaque Rust closure capturing JS roots.
 pub(crate) struct HostIndexedLive {
+    /// A named-only [LegacyOverrideBuiltIns] object has enumerable
+    /// properties and an O(1) membership query on the ordinary read path.
+    pub(crate) overriding: Option<fn(&Interp, &Value, &str) -> bool>,
     pub(crate) state: Value,
     pub(crate) length: fn(&Interp, &Value) -> u32,
     pub(crate) names: Option<fn(&Interp, &Value) -> Vec<String>>,
@@ -8914,11 +8917,37 @@ impl Interp {
             )
             .unwrap()
             .live = Some(Rc::new(HostIndexedLive {
+            overriding: None,
             state,
             length,
             names,
             named_getter,
         }));
+        Ok(())
+    }
+
+    /// Web IDL #legacy-platform-objects: an enumerable, named-only,
+    /// read-only getter with [LegacyOverrideBuiltIns]. The supported-name
+    /// query is pure. Only a hit needs the traced JS callback.
+    #[cfg(feature = "embed")]
+    pub(crate) fn install_overriding_named_properties(
+        &mut self,
+        target: &Value,
+        state: Value,
+        names: fn(&Interp, &Value) -> Vec<String>,
+        supported: fn(&Interp, &Value, &str) -> bool,
+        getter: Value,
+    ) -> Result<(), Value> {
+        self.install_readonly_indexed_properties(target, 0, getter)?;
+        let key = Gc::as_ptr(&target.as_obj().unwrap()) as usize;
+        self.host_indexed.get_mut(&self.gc_heap, &key).unwrap().live =
+            Some(Rc::new(HostIndexedLive {
+                overriding: Some(supported),
+                state,
+                length: |_, _| 0,
+                names: Some(names),
+                named_getter: Some(getter),
+            }));
         Ok(())
     }
 
@@ -9529,6 +9558,7 @@ impl Interp {
                 length: 0,
                 getter,
                 live: Some(Rc::new(HostIndexedLive {
+                    overriding: None,
                     state,
                     length,
                     names: Some(names),
@@ -12476,7 +12506,13 @@ impl Interp {
         !self.host_indexed.is_empty()
             && self
                 .host_indexed
-                .contains_key(&(Gc::as_ptr(object) as usize))
+                .get(&(Gc::as_ptr(object) as usize))
+                .is_some_and(|properties| {
+                    properties
+                        .live
+                        .as_ref()
+                        .is_none_or(|live| live.overriding.is_none())
+                })
             && crate::value::canonical_index(key).is_some()
     }
 
@@ -12500,6 +12536,15 @@ impl Interp {
         let Some(properties) = self.host_indexed.get(&ptr) else {
             return Ok(None);
         };
+        // Web IDL excludes array indices from named lookup only when
+        // the object supports indexed properties.
+        if properties
+            .live
+            .as_ref()
+            .is_some_and(|live| live.overriding.is_some())
+        {
+            return self.host_named_own_value(object, key);
+        }
         if index >= self.host_indexed_len(object).unwrap_or(0) {
             return Ok(None);
         }

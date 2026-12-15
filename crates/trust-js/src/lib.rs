@@ -1394,8 +1394,8 @@ pub mod embed {
     pub use crate::interpreter::ArrayBufferBytes;
     pub use crate::scope::{
         BigInt, Ctx, EvalError, HostJobContextEnter, HostJobContextLeave, IndexedLength,
-        IndexedNames, JsString, NativeCaptureFn, NativeFn, Object, Symbol, Value, ValueKind,
-        ValueList,
+        IndexedNames, JsString, NamedMembership, NativeCaptureFn, NativeFn, Object, Symbol, Value,
+        ValueKind, ValueList,
     };
     pub use crate::value::{
         NativeCallableRetained, NativeCaptures, NativeRetainedMemoryVisitor,

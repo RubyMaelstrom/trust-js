@@ -970,7 +970,7 @@ pub(crate) fn object_get_own_property(
         return Ok(Some(Property::data(
             value,
             false,
-            crate::value::canonical_index(key).is_some(),
+            i.host_property_enumerable(o, key),
             true,
         )));
     }
@@ -1444,7 +1444,7 @@ fn enumerable_own_value_list(i: &mut Interp, o: &Value, entries: bool) -> Result
             // descriptor and performs a separate Get. An earlier indexed getter can therefore
             // delete or change a later expando, but cannot add it to the snapshot.
             let enumerable = if ab(i.host_indexed_own_value(&object, &key))?.is_some() {
-                crate::value::canonical_index(&key).is_some()
+                i.host_property_enumerable(&object, &key)
             } else {
                 object
                     .borrow()
@@ -2337,7 +2337,7 @@ fn object_define_properties(
         } else {
             let object = props.as_obj().unwrap();
             if ab(i.host_indexed_own_value(&object, &key))?.is_some() {
-                crate::value::canonical_index(&key).is_some()
+                i.host_property_enumerable(&object, &key)
             } else {
                 object
                     .borrow()
@@ -4537,7 +4537,7 @@ fn install_object(it: &mut Interp) {
             return Ok(Value::Bool(e));
         }
         if ab(i.host_indexed_own_value(&o, &key))?.is_some() {
-            return Ok(Value::Bool(crate::value::canonical_index(&key).is_some()));
+            return Ok(Value::Bool(i.host_property_enumerable(&o, &key)));
         }
         let e = o
             .borrow()
@@ -4737,7 +4737,7 @@ fn install_object(it: &mut Interp) {
             // Object.keys ultimately keeps only the key.
             for key in own_keys.into_iter().filter(|key| !Interp::is_sym_key(key)) {
                 let enumerable = if ab(i.host_indexed_own_value(&o, &key))?.is_some() {
-                    crate::value::canonical_index(&key).is_some()
+                    i.host_property_enumerable(&o, &key)
                 } else {
                     o.borrow()
                         .props
@@ -4995,7 +4995,7 @@ fn install_object(it: &mut Interp) {
             let keys = ordinary_own_keys_ordered(i, &o)?;
             for k in keys {
                 let enumerable = if ab(i.host_indexed_own_value(&o, &k))?.is_some() {
-                    crate::value::canonical_index(&k).is_some()
+                    i.host_property_enumerable(&o, &k)
                 } else {
                     o.borrow()
                         .props
@@ -9784,7 +9784,7 @@ fn iterator_zip(i: &mut Interp, a: &[Value], keyed: bool) -> Result<Value, Value
             } else {
                 let object = input.as_obj().unwrap();
                 if ab(i.host_indexed_own_value(&object, &k))?.is_some() {
-                    crate::value::canonical_index(&k).is_some()
+                    i.host_property_enumerable(&object, &k)
                 } else {
                     object
                         .borrow()
@@ -9972,7 +9972,15 @@ pub(crate) fn ordinary_own_keys_ordered(i: &mut Interp, o: &Gc) -> Result<Vec<St
     indices.sort_unstable();
     indices.dedup();
     let mut out: Vec<String> = indices.into_iter().map(|n| n.to_string()).collect();
-    out.extend(names);
+    // Web IDL #legacy-platform-object-ownpropertykeys lists supported
+    // names before all real expandos on a named-only object.
+    if !names.is_empty() && i.host_overrides_builtins(o) {
+        let mut ordered = names;
+        ordered.append(&mut out);
+        out = ordered;
+    } else {
+        out.extend(names);
+    }
     out.extend(strings);
     out.extend(symbols);
     Ok(out)

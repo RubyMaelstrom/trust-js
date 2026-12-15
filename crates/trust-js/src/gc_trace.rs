@@ -790,6 +790,7 @@ impl GcTrace for crate::interpreter::HostIndexedProperties {
         getter.trace_gc(sink);
         if let Some(live) = live {
             let crate::interpreter::HostIndexedLive {
+                overriding: _,
                 state,
                 length: _,
                 names: _,

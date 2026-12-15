@@ -15,6 +15,11 @@ impl Interp {
             .get(&(Gc::as_ptr(object) as usize))
             .and_then(|properties| properties.live.as_ref())
             .is_some_and(|live| {
+                if let Some(lookup) = live.overriding {
+                    return self.with_host_query(|interp| {
+                        lookup(interp, &live.state, crate::value::decode_string_key(key))
+                    });
+                }
                 live.names.is_some_and(|names| {
                     let supported = self.with_host_query(|interp| names(interp, &live.state));
                     supported
@@ -25,20 +30,24 @@ impl Interp {
     }
 
     pub(crate) fn host_named_visible(&mut self, object: &Gc, key: &str) -> Result<bool, Abrupt> {
-        if self.host_indexed.is_empty()
-            || object.borrow().ic_plain()
-            || Self::is_sym_key(key)
-            || !self
-                .host_indexed
-                .get(&(Gc::as_ptr(object) as usize))
-                .is_some_and(|properties| {
-                    properties
-                        .live
-                        .as_ref()
-                        .is_some_and(|live| live.names.is_some())
-                })
-        {
+        if self.host_indexed.is_empty() || object.borrow().ic_plain() || Self::is_sym_key(key) {
             return Ok(false);
+        }
+        let Some(live) = self
+            .host_indexed
+            .get(&(Gc::as_ptr(object) as usize))
+            .and_then(|p| p.live.as_ref())
+            .filter(|live| live.names.is_some())
+        else {
+            return Ok(false);
+        };
+        // Web IDL #dfn-named-property-visibility. A real own property,
+        // including an unforgeable, wins even with [LegacyOverrideBuiltIns].
+        if let Some(lookup) = live.overriding {
+            return Ok(!object.borrow().props.contains(key)
+                && self.with_host_query(|interp| {
+                    lookup(interp, &live.state, crate::value::decode_string_key(key))
+                }));
         }
         // Native supported-name queries are pure. Ordinary own/prototype
         // properties can disprove visibility without constructing all names.
@@ -105,7 +114,18 @@ impl Interp {
         key: &str,
     ) -> Result<Option<bool>, Abrupt> {
         self.host_indexed_own_value(object, key)
-            .map(|value| value.map(|_| crate::value::canonical_index(key).is_some()))
+            .map(|value| value.map(|_| self.host_property_enumerable(object, key)))
+    }
+
+    pub(crate) fn host_overrides_builtins(&self, object: &Gc) -> bool {
+        self.host_indexed
+            .get(&(Gc::as_ptr(object) as usize))
+            .and_then(|p| p.live.as_ref())
+            .is_some_and(|live| live.overriding.is_some())
+    }
+
+    pub(crate) fn host_property_enumerable(&self, object: &Gc, key: &str) -> bool {
+        crate::value::canonical_index(key).is_some() || self.host_overrides_builtins(object)
     }
 
     pub(crate) fn host_named_keys(&mut self, object: &Gc) -> Result<Vec<String>, Abrupt> {
@@ -123,7 +143,12 @@ impl Interp {
         let supported = self.with_host_query(|interp| names(interp, &live.state));
         for name in supported {
             let name = crate::value::encode_owned_string_key(name);
-            if self.host_named_visible(object, &name)? {
+            let visible = if live.overriding.is_some() {
+                !object.borrow().props.contains(&name)
+            } else {
+                self.host_named_visible(object, &name)?
+            };
+            if visible {
                 result.push(name);
             }
         }
@@ -133,7 +158,8 @@ impl Interp {
     /// [[DefineOwnProperty]] tests supported names even when a prototype
     /// property makes them invisible; existing ordinary expandos can be redefined.
     pub(crate) fn host_named_reject_define(&self, object: &Gc, key: &str) -> bool {
-        !object.borrow().props.contains(key) && self.host_named_supported(object, key)
+        (!object.borrow().props.contains(key) || self.host_overrides_builtins(object))
+            && self.host_named_supported(object, key)
     }
 }
 
@@ -198,6 +224,63 @@ mod tests {
             .unwrap_or_else(|_| panic!("live collection installs"));
         });
         engine
+    }
+
+    #[test]
+    fn overriding_named_getter_is_enumerable_and_has_no_indexed_properties() {
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut engine = Engine::new();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(0);
+            engine.scope(|cx| {
+                let state = value(cx, "globalThis.collectionState={length:3};collectionState");
+                let target = value(
+                    cx,
+                    "globalThis.liveCollection=Object.create({hidden:42});liveCollection",
+                );
+                let getter = value(cx, "(key)=>key+' value'");
+                cx.install_overriding_named_properties(
+                    &target,
+                    state,
+                    names,
+                    |cx, state, key| {
+                        length(cx, state) != 0 && matches!(key, "hidden" | "named" | "99")
+                    },
+                    getter,
+                )
+                .unwrap_or_else(|_| panic!("named getter installs"));
+            });
+            assert_eq!(
+                run(
+                    &mut engine,
+                    r#"(()=>{
+                const c=liveCollection, check=(ok,m)=>{if(!ok)throw Error(m)};
+                for(let n=0;n<6;n++) {
+                    const active=n%2===0;
+                    collectionState.length=active?3:0;
+                    check(c.hidden===(active?'hidden value':42),'prototype precedence');
+                    check(c[99]===(active?'99 value':undefined),'numeric name');
+                    check(('named' in c)===active,'membership');
+                }
+                c.named='own'; c[1]='ordinary'; collectionState.length=3;
+                check(c.named==='own'&&c[1]==='ordinary','expandos');
+                check(!Reflect.defineProperty(c,'named',{value:1}),'reject supported expando definition');
+                check(Reflect.deleteProperty(c,'named')&&c.named==='named value','reveal');
+                const desc=Object.getOwnPropertyDescriptor(c,'hidden');
+                check(desc.enumerable&&!desc.writable&&desc.configurable,'descriptor');
+                check(Reflect.ownKeys(c).join()==='named,hidden,99,1','keys '+Reflect.ownKeys(c));
+                check(Object.keys(c).join()==='named,hidden,99,1','enumerable keys');
+                check(Object.values(c).join()==='named value,hidden value,99 value,ordinary','values');
+                check(Object.hasOwn(c,'99')&&c.propertyIsEnumerable('named'),'enumerability');
+                check(!Reflect.deleteProperty(c,'99')&&!Reflect.set(c,'hidden',0),'read-only');
+                check(!Reflect.preventExtensions(c),'extensible');
+                return 'ok';
+            })()"#
+                ),
+                "ok",
+                "{tier:?}"
+            );
+        }
     }
 
     #[test]
