@@ -1958,7 +1958,25 @@ impl<'s> Ctx<'s> {
         base: &str,
         src: &str,
     ) -> Vec<(String, Option<String>)> {
-        self.it().prepare_module_requests(key, base, src)
+        self.it().prepare_module_requests(key, base, src, 0)
+    }
+
+    /// Prepare the module at a zero-based line offset in the enclosing
+    /// resource. The source text and import base retain their own values.
+    pub fn prepare_module_requests_at(
+        &mut self,
+        key: &str,
+        base: &str,
+        src: &str,
+        line: u32,
+    ) -> Vec<(String, Option<String>)> {
+        self.it().prepare_module_requests(key, base, src, line)
+    }
+
+    /// The innermost author source and one-based line and UTF-16 column.
+    /// No Error construction, stack string formatting or property access.
+    pub fn script_location(&self) -> Option<(String, u32, u32)> {
+        self.it_ref().script_location()
     }
 
     /// HTML #run-a-module-script. Returns the evaluation promise, including

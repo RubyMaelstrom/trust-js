@@ -1248,6 +1248,33 @@ impl Interp {
     /// `Error.stackTraceLimit` is not a Number.
     pub(crate) fn capture_stack_trace(&self, skip: Skip) -> Option<Box<StackTrace>> {
         let limit = self.stack_trace_limit()?;
+        let frames = self.capture_frames(skip, limit);
+        let mut trace = Box::new(StackTrace {
+            frames,
+            lines: None,
+            charge: Default::default(),
+        });
+        trace.settle_charge();
+        Some(trace)
+    }
+
+    #[cfg(feature = "embed")]
+    pub(crate) fn script_location(&self) -> Option<(String, u32, u32)> {
+        // This is a host diagnostic, independent of Error.stackTraceLimit.
+        for frame in self.capture_frames(Skip::None, 8) {
+            let Some(source) = frame.source else { continue };
+            let offset = if frame.position == NO_POSITION {
+                frame.start
+            } else {
+                frame.position
+            };
+            let (line, column) = source.line_column(offset);
+            return Some((crate::jstr::to_text(&source.url).into_owned(), line, column));
+        }
+        None
+    }
+
+    fn capture_frames(&self, skip: Skip, limit: usize) -> Vec<Frame> {
         let mut frames = Vec::new();
         let mut skipping = matches!(skip, Skip::UntilSeen(_));
         // The position of the context being visited: the innermost runs at `call_site`, each
@@ -1325,13 +1352,7 @@ impl Interp {
         if skipping {
             frames.clear();
         }
-        let mut trace = Box::new(StackTrace {
-            frames,
-            lines: None,
-            charge: Default::default(),
-        });
-        trace.settle_charge();
-        Some(trace)
+        frames
     }
 
     /// The operation at byte `position` of the current context failed with `thrown`: give the

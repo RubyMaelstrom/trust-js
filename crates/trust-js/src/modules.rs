@@ -69,7 +69,19 @@ pub struct DynamicImport<'a> {
     pub metadata: Option<&'a ScriptMetadata>,
 }
 
-pub(crate) type DynamicModuleLoader = dyn Fn(&mut crate::host::OpState, DynamicImport<'_>) -> bool;
+/// How the host handles a dynamic import request.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ImportAction {
+    /// Complete the request from a fetch task.
+    Pending,
+    /// Use the installed synchronous loader instead.
+    Fallback,
+    /// Resolution or attribute validation failed before a fetch was possible.
+    #[cfg(feature = "embed")]
+    Reject,
+}
+pub(crate) type DynamicModuleLoader =
+    dyn Fn(&mut crate::host::OpState, DynamicImport<'_>) -> ImportAction;
 
 /// A host's synchronous, resolution-only operation bound to one module script.
 /// It may retain native state such as a shared import map, never JavaScript values.
@@ -665,8 +677,9 @@ impl Interp {
         key: &str,
         base: &str,
         src: &str,
+        line: u32,
     ) -> Vec<(String, Option<String>)> {
-        self.prepare_module_source(key, base, src);
+        self.prepare_module_source_at(key, base, src, line);
         let key = authority_module_key(self.realm_id, self.default_load_authority(), key);
         match self.prepared_modules.get(&key) {
             Some(PreparedModule::Source(body, _)) => module_dependency_specifiers(body)
@@ -696,6 +709,11 @@ impl Interp {
 
     #[cfg(feature = "embed")]
     pub(crate) fn prepare_module_source(&mut self, key: &str, base: &str, src: &str) {
+        self.prepare_module_source_at(key, base, src, 0);
+    }
+
+    #[cfg(feature = "embed")]
+    fn prepare_module_source_at(&mut self, key: &str, base: &str, src: &str, line: u32) {
         let authority = self.default_load_authority();
         if !self.authority_is_live(authority) {
             return;
@@ -709,7 +727,11 @@ impl Interp {
         if !self.room_for_preparation(src.len()) {
             return;
         }
-        let origin = crate::stack_trace::SourceOrigin::new(base);
+        let origin = crate::stack_trace::SourceOrigin {
+            url: base,
+            line,
+            column: 0,
+        };
         let text = crate::jstr::from_text(src);
         let prepared = match crate::parser::parse_module_from(&text, Some(&origin)) {
             Ok((body, source)) => {
@@ -2472,7 +2494,7 @@ impl Interp {
                     },
                 )
             });
-            if accepted {
+            if accepted == ImportAction::Pending {
                 return promise;
             }
             if self
@@ -2485,6 +2507,15 @@ impl Interp {
                 .is_none()
             {
                 // A synchronous completion already consumed the request. Never fetch twice.
+                return promise;
+            }
+            #[cfg(feature = "embed")]
+            if accepted == ImportAction::Reject {
+                // HTML HostLoadImportedModule and ECMA-262 ContinueDynamicImport:
+                // resolution errors reject the capability in this job. Promise
+                // reactions remain microtasks.
+                let error = self.make_error("TypeError", "Invalid module request");
+                self.reject_promise(&promise, error);
                 return promise;
             }
         }

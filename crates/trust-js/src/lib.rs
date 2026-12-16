@@ -1038,13 +1038,17 @@ impl Engine {
         loader: impl Fn(u64, u64, &str, &str, Option<&str>) -> bool + 'static,
     ) {
         self.interp.dynamic_module_loader = Some(std::rc::Rc::new(move |_, request| {
-            loader(
+            if loader(
                 request.id,
                 request.context,
                 request.specifier,
                 request.referrer,
                 request.module_type,
-            )
+            ) {
+                crate::modules::ImportAction::Pending
+            } else {
+                crate::modules::ImportAction::Fallback
+            }
         }));
     }
 
@@ -1056,7 +1060,7 @@ impl Engine {
     pub fn set_dynamic_import_hooks(
         &mut self,
         capture: fn(&embed::OpState, u64, Option<&str>) -> Option<embed::ScriptMetadata>,
-        loader: impl Fn(&mut embed::OpState, embed::DynamicImport<'_>) -> bool + 'static,
+        loader: impl Fn(&mut embed::OpState, embed::DynamicImport<'_>) -> embed::ImportAction + 'static,
     ) {
         self.op_state()
             .put(crate::modules::ScriptMetadataHook(capture));
@@ -1435,7 +1439,7 @@ pub mod embed {
         RetainedExternalMemory, RetainedMemory,
     };
     pub use crate::interpreter::ArrayBufferBytes;
-    pub use crate::modules::{DynamicImport, ImportMetaResolve, ScriptMetadata};
+    pub use crate::modules::{DynamicImport, ImportAction, ImportMetaResolve, ScriptMetadata};
     pub use crate::scope::{
         BigInt, Ctx, EvalError, HostJobContextEnter, HostJobContextLeave, IndexedLength,
         IndexedNames, JsString, NamedMembership, NativeCaptureFn, NativeFn, Object, Symbol, Value,
@@ -2127,6 +2131,50 @@ mod module_host_context_tests {
     use crate::bytecode::Tier;
 
     #[test]
+    fn module_resolution_rejection_is_a_microtask_and_keeps_no_import_root() {
+        let mut engine = Engine::new();
+        engine.set_module_loader(|_, _| panic!("blocked module reached loader"));
+        engine.set_dynamic_import_hooks(|_, _, _| None, |_, _| embed::ImportAction::Reject);
+        engine
+            .eval(
+                r#"
+            let order=['start'];
+            import('unknown').catch(e=>order.push(e instanceof TypeError));
+            Promise.resolve().then(()=>order.push('later'));
+            order.push('sync');
+        "#,
+                false,
+            )
+            .unwrap();
+        assert!(
+            matches!(engine.eval("order.join('|')",false),Ok(Completion::Value(v)) if v=="start|sync|true|later")
+        );
+        assert!(engine.interp.gc_heap.agent.work.borrow().imports.is_empty());
+    }
+
+    #[test]
+    fn module_script_location_uses_line_offset_without_error_formatting() {
+        let mut engine = Engine::new();
+        engine.scope(|cx| {
+            cx.define_embed_global("where", 0, |ctx, _, _| {
+                let (url, line, col) = ctx.script_location().unwrap();
+                Ok(ctx.string(format!("{url}|{line}|{col}")))
+            });
+            let key = "inline";
+            let url = "https://e.invalid/document";
+            let source = "Error.stackTraceLimit = 0;\nglobalThis.locationLog=where();";
+            assert!(cx
+                .prepare_module_requests_at(key, url, source, 14)
+                .is_empty());
+            cx.eval_module_script_interruptible(source, key, Some(url))
+                .unwrap();
+        });
+        assert!(
+            matches!(engine.eval("locationLog",false),Ok(Completion::Value(v)) if v=="https://e.invalid/document|16|24")
+        );
+    }
+
+    #[test]
     fn string_compilation_checks_brands_and_policy_before_parsing() {
         use embed::Value as V;
         for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
@@ -2196,7 +2244,7 @@ mod module_host_context_tests {
                     .unwrap()
                     .clone();
                 state.get_mut::<State>().unwrap().observed.push(data);
-                false
+                embed::ImportAction::Fallback
             },
         );
         for (name, n) in [("first", 1), ("second", 2)] {
