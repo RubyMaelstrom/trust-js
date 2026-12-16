@@ -975,9 +975,18 @@ impl<'s> Ctx<'s> {
         Err(self.make_error("TypeError", message))
     }
 
-    /// The global object (`globalThis`) of the current Realm.
+    /// The actual global object of the current Realm. This remains the
+    /// host's Realm key when the public global receiver is distinct.
     pub fn global_this(&self) -> Value<'s> {
         Value::from_internal(self.interp.global_this())
+    }
+
+    /// Set the new Realm's public global this binding and initial
+    /// globalThis value (ECMA-262 InitializeHostDefinedRealm). Call only
+    /// during bootstrap, before evaluating author code. The receiver must
+    /// be an object. This does not replace the global object or its bindings.
+    pub fn initialize_global_receiver(&mut self, receiver: &Value<'s>) -> bool {
+        self.it().initialize_global_receiver(receiver.as_internal())
     }
 
     /// A fresh `ArrayBuffer` initialized with `bytes`, with the realm's intrinsic

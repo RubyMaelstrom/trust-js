@@ -6675,7 +6675,7 @@ impl Interp {
             let global_env = new_var_scope(None);
             global_env.borrow_mut().vars.insert(
                 crate::atom::names::THIS.atom(),
-                Binding::data(Value::Obj(self.global), false, true),
+                Binding::data(self.global_receiver(), false, true),
             );
             let state = HostSettingsState {
                 global_env,
@@ -8206,7 +8206,59 @@ impl Interp {
         Object::new(Some(self.object_proto))
     }
 
-    /// The global object (`globalThis`) as a value — for embedders that must expose it
+    /// ECMA-262 NewGlobalEnvironment / OrdinaryCallBindThis. The public
+    /// global environment is shared by reentrant snapshots of the Realm.
+    /// Keep a single traced receiver there, independent of the writable
+    /// globalThis property. A public receiver can outlive several Realms
+    /// and must not become a membership key for any of their GC groups.
+    #[inline]
+    pub(crate) fn global_receiver(&self) -> Value {
+        #[cfg(feature = "embed")]
+        {
+            self.global_env
+                .borrow()
+                .vars
+                .get_atom(crate::atom::names::THIS.atom())
+                .map_or(Value::Obj(self.global), |binding| binding.value())
+        }
+        #[cfg(not(feature = "embed"))]
+        {
+            Value::Obj(self.global)
+        }
+    }
+
+    /// InitializeHostDefinedRealm allows distinct global and this objects.
+    /// Run once during host initialization, before author execution.
+    #[cfg(feature = "embed")]
+    pub(crate) fn initialize_global_receiver(&mut self, receiver: &Value) -> bool {
+        if !receiver.is_object() {
+            return false;
+        }
+        let Some(old) = self.global_receiver().as_obj() else {
+            return false;
+        };
+        if !Gc::ptr_eq(&self.global, &old) {
+            return false;
+        }
+        {
+            let mut object = self.global.borrow_mut();
+            if !object
+                .props
+                .get("globalThis")
+                .is_some_and(|p| p.writable() && !p.accessor())
+            {
+                return false;
+            }
+            object.props.set_value("globalThis", *receiver);
+        }
+        self.global_env.borrow_mut().vars.insert(
+            crate::atom::names::THIS.atom(),
+            Binding::data(*receiver, false, true),
+        );
+        true
+    }
+
+    /// The actual global object as a value — for embedders that must expose it
     /// (N-API's `napi_get_global`).
     pub fn global_this(&self) -> Value {
         Value::Obj(self.global)
@@ -16183,7 +16235,7 @@ impl Interp {
             return this;
         }
         match this.view() {
-            ValueView::Undefined | ValueView::Null => Value::Obj(self.global),
+            ValueView::Undefined | ValueView::Null => self.global_receiver(),
             ValueView::Obj(_) => this,
             _ => crate::builtins::box_primitive_pub(self, this),
         }
@@ -16200,7 +16252,7 @@ impl Interp {
         } else if strict || this.is_object() {
             this
         } else if this.is_nullish() {
-            Value::Obj(self.global)
+            self.global_receiver()
         } else {
             crate::builtins::box_primitive_pub(self, this)
         }
@@ -19327,7 +19379,7 @@ impl Interp {
                     this
                 } else {
                     match this.view() {
-                        ValueView::Undefined | ValueView::Null => Value::Obj(self.global),
+                        ValueView::Undefined | ValueView::Null => self.global_receiver(),
                         ValueView::Obj(_) => this,
                         // Sloppy mode: a primitive `this` is boxed to its wrapper (ToObject).
                         _ => crate::builtins::box_primitive_pub(self, this),

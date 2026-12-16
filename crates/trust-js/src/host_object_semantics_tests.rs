@@ -90,3 +90,57 @@ fn host_object_semantics_configuration_refuses_proxies_and_existing_integrity_le
         assert!(!cx.set_host_object_invariants(&Value::Num(1.0), true, true));
     });
 }
+
+#[test]
+fn host_global_receiver_is_distinct_stable_and_realm_local() {
+    for tier in TIERS {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(0);
+        engine.scope(|cx| {
+            let root = cx.global_this();
+            let child = cx.create_embed_realm();
+            for (global, n) in [(root, 1.), (child, 2.)] {
+                cx.with_embed_realm(&global, |ctx| {
+                    assert!(!ctx.initialize_global_receiver(&Value::Null));
+                    let receiver = ctx.new_object_with_proto(&Value::Null);
+                    assert!(ctx.member_set(&receiver, "id", Value::Num(n)).is_ok());
+                    assert!(ctx.initialize_global_receiver(&receiver));
+                    assert!(!ctx.initialize_global_receiver(&global));
+                    assert_eq!(
+                        ctx.object_addr(&global),
+                        ctx.object_addr(&ctx.global_this())
+                    );
+                })
+                .unwrap_or_else(|_| panic!("realm bootstrap"));
+            }
+            assert!(cx.member_set(&root, "child", child).is_ok());
+        });
+        assert_eq!(
+            eval(
+                &mut engine,
+                r#"
+            var value = 17;
+            const receiver = this, foreign = child.eval("this");
+            const indirect = eval;
+            function read(){return this}
+            function strict(){"use strict";return this}
+            const arrow = () => this;
+            const pass = [globalThis === this, value, this.value, receiver.id, foreign.id,
+                receiver !== foreign, child.globalThis === foreign, child !== foreign];
+            globalThis = {}; delete child.globalThis;
+            for (let i=0;i<100;i++) {
+                if (read() !== receiver || read.call(null) !== receiver ||
+                    strict() !== undefined || strict.call(null) !== null || arrow() !== receiver)
+                    throw Error("wrong receiver");
+            }
+            pass.push(this === receiver, indirect("this") === receiver,
+                child.eval("this") === foreign, child.Function("return this")() === foreign);
+            pass.join("|")
+        "#
+            ),
+            "true|17||1|2|true|true|true|true|true|true|true",
+            "{tier:?}"
+        );
+    }
+}
