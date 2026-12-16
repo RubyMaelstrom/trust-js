@@ -21,6 +21,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 /// Source and provenance from one successful host module load.
+#[derive(Clone)]
 pub struct FetchedModule {
     /// The resolved request key, used for module identity.
     pub request_url: String,
@@ -766,15 +767,20 @@ impl Interp {
         key: &str,
         src: Option<ModuleSource>,
     ) -> Result<(), Abrupt> {
-        let existing: std::collections::HashSet<String> =
-            self.module_recs.keys().cloned().collect();
-        let result = self.parse_and_register(key, src);
+        // InnerModuleLoading owns the records it creates. A pre-existing
+        // graph is already registered. Never clone all of the Realm's keys
+        // just to discover which entries one failed load must roll back.
+        let mut created = Vec::new();
+        let result = self.parse_and_register(key, src, &mut created);
         if result.is_err() {
-            self.module_recs.retain(|key, _| existing.contains(key));
-            self.modules.retain(|key, _| existing.contains(key));
+            for key in created {
+                self.module_recs.remove(&key);
+                self.modules.remove(&key);
+            }
         } else if !self.prepared_modules.is_empty() {
-            self.prepared_modules
-                .retain(|key, _| !self.module_recs.contains_key(key));
+            for key in created {
+                self.prepared_modules.remove(&key);
+            }
         }
         result
     }
@@ -782,7 +788,12 @@ impl Interp {
     /// Parse `key` and, transitively, every dependency — registering each module's environment,
     /// namespace object, and export tables. No user code runs and no linking happens yet, so a later
     /// ResolveExport can see the whole graph. Idempotent per key.
-    fn parse_and_register(&mut self, key: &str, src: Option<ModuleSource>) -> Result<(), Abrupt> {
+    fn parse_and_register(
+        &mut self,
+        key: &str,
+        src: Option<ModuleSource>,
+        created: &mut Vec<String>,
+    ) -> Result<(), Abrupt> {
         if self.module_recs.contains_key(key) {
             return Ok(());
         }
@@ -927,6 +938,7 @@ impl Interp {
         );
         let ns_obj = Object::new(None);
         let ns = Value::Obj(ns_obj);
+        created.push(key.to_string());
         self.modules.insert(key.to_string(), ns);
         let meta = self.build_import_meta(key, referrer);
         // `import.meta` resolves lexically: a function exported from this module keeps seeing
@@ -989,7 +1001,7 @@ impl Interp {
 
         // Recurse: parse each dependency (fetched during specifier resolution above).
         for (canon, dsrc) in dep_srcs {
-            self.parse_and_register(&canon, Some(dsrc))?;
+            self.parse_and_register(&canon, Some(dsrc), created)?;
         }
         Ok(())
     }
@@ -1074,13 +1086,16 @@ impl Interp {
                 Resolution::Ambiguous => {
                     return Err(self.throw(
                         "SyntaxError",
-                        format!("the requested module provides an ambiguous export named '{name}'"),
+                        format!(
+                            "ambiguous export '{name}' re-exported by '{}'",
+                            module_map_url(key)
+                        ),
                     ));
                 }
                 Resolution::NotFound => {
                     return Err(self.throw(
                         "SyntaxError",
-                        format!("the requested module does not provide an export named '{name}'"),
+                        format!("the requested module does not provide an export named '{name}' re-exported by '{}'",module_map_url(key)),
                     ));
                 }
             }
@@ -2557,7 +2572,7 @@ impl Interp {
     pub(crate) fn finish_dynamic_module_load(
         &mut self,
         request_id: u64,
-        result: Option<FetchedModule>,
+        result: Option<std::borrow::Cow<'_, FetchedModule>>,
     ) -> bool {
         let pending = self
             .gc_heap
@@ -2586,7 +2601,7 @@ impl Interp {
     fn finish_routed_dynamic_import(
         &mut self,
         pending: &PendingDynamicImport,
-        result: Option<FetchedModule>,
+        result: Option<std::borrow::Cow<'_, FetchedModule>>,
     ) {
         let request = crate::agent_control::LoadedRequest {
             specifier: pending.specifier.clone(),
@@ -2606,8 +2621,16 @@ impl Interp {
                         Some(t @ ("json" | "text" | "bytes")) => format!("{canon}#{t}"),
                         _ => canon,
                     };
-                    let source = typed_module_source(loaded, pending.attr_type.as_deref());
-                    self.load_requested_modules(&canon, Some(source))
+                    // A concurrent import can share this response. Only
+                    // the first registration needs the actual source bytes.
+                    let registered = if self.module_recs.contains_key(&canon) {
+                        Ok(())
+                    } else {
+                        let source =
+                            typed_module_source(loaded.into_owned(), pending.attr_type.as_deref());
+                        self.load_requested_modules(&canon, Some(source))
+                    };
+                    registered
                         .and_then(|()| self.link_module(&canon))
                         .map(|()| canon)
                 }

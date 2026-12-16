@@ -1084,8 +1084,32 @@ impl Engine {
         result: Option<FetchedModule>,
     ) -> bool {
         self.interp.activate_gc_heap();
-        self.interp
-            .with_author_entry(|interp| interp.finish_dynamic_module_load(request_id, result))
+        self.interp.with_author_entry(|interp| {
+            interp.finish_dynamic_module_load(request_id, result.map(std::borrow::Cow::Owned))
+        })
+    }
+
+    /// Finish the pending imports joined to one authorized response, in
+    /// registration order. Each keeps its own realm, capability and load
+    /// authority. Pump jobs only after all callbacks have been delivered.
+    pub fn finish_dynamic_fetched_modules(
+        &mut self,
+        requests: &[u64],
+        result: Option<FetchedModule>,
+    ) {
+        let Some((&last, rest)) = requests.split_last() else {
+            return;
+        };
+        self.interp.activate_gc_heap();
+        self.interp.with_author_entry(|interp| {
+            for &id in rest {
+                interp.finish_dynamic_module_load(
+                    id,
+                    result.as_ref().map(std::borrow::Cow::Borrowed),
+                );
+            }
+            interp.finish_dynamic_module_load(last, result.map(std::borrow::Cow::Owned));
+        });
     }
 
     /// The base URL of the classic scripts evaluated from now on (HTML: a classic script's base
@@ -2150,6 +2174,70 @@ mod module_host_context_tests {
             matches!(engine.eval("order.join('|')",false),Ok(Completion::Value(v)) if v=="start|sync|true|later")
         );
         assert!(engine.interp.gc_heap.agent.work.borrow().imports.is_empty());
+    }
+
+    #[test]
+    fn module_joined_fetch_settles_in_order_and_rolls_back_only_new_records() {
+        use std::{cell::RefCell, rc::Rc};
+        let mut engine = Engine::new();
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let seen = requests.clone();
+        engine.set_async_dynamic_module_loader_with_context(move |id, _, _, _, _| {
+            seen.borrow_mut().push(id);
+            true
+        });
+        engine
+            .eval(
+                r#"
+            globalThis.log = [];
+            globalThis.again = () => import('stable');
+            for (let n = 0; n !== 4; ++n) again().then(m => log.push(n, m.x));
+        "#,
+                false,
+            )
+            .unwrap();
+        let ids = requests.take();
+        assert_eq!(ids.len(), 4);
+        engine.finish_dynamic_fetched_modules(
+            &ids,
+            Some(("stable".into(), "export const x = 42;".into()).into()),
+        );
+        engine.run_microtasks();
+        let stable = engine.interp.module_recs.len();
+        assert_eq!(stable, 1);
+        engine.set_module_loader(|name, _| match name {
+            "stable" => Some((name.into(), "throw 1".into())),
+            "a" => Some((name.into(), "import 'missing';".into())),
+            _ => None,
+        });
+        engine
+            .eval(
+                "globalThis.retry = () => import('entry'); retry().catch(e => log.push(e.name))",
+                false,
+            )
+            .unwrap();
+        let entry = || {
+            Some(
+                (
+                    "entry".into(),
+                    "import {x} from 'stable'; import 'a'; export default x+1;".into(),
+                )
+                    .into(),
+            )
+        };
+        engine.finish_dynamic_fetched_modules(&requests.take(), entry());
+        engine.run_microtasks();
+        assert_eq!(engine.interp.module_recs.len(), stable);
+        assert_eq!(engine.interp.modules.len(), stable);
+        engine.set_module_loader(|name, _| Some((name.into(), String::new())));
+        engine
+            .eval("retry().then(m=>log.push(m.default))", false)
+            .unwrap();
+        engine.finish_dynamic_fetched_modules(&requests.take(), entry());
+        engine.run_microtasks();
+        assert!(
+            matches!(engine.eval("log.join('|')",false), Ok(Completion::Value(v)) if v=="0|42|1|42|2|42|3|42|TypeError|43")
+        );
     }
 
     #[test]
