@@ -983,6 +983,18 @@ impl Engine {
         self.interp.module_loader = Some(std::rc::Rc::new(loader));
     }
 
+    /// Install the HTML HostGetImportMetaProperties hook before linking modules.
+    /// `prepare` receives the originating host job context and public module base URL.
+    /// Its native-only resolver must not fetch. Returning None throws a TypeError.
+    /// Hosts without this hook keep their existing `import.meta` properties.
+    #[cfg(feature = "embed")]
+    pub fn set_import_meta_resolver(
+        &mut self,
+        prepare: fn(&mut embed::OpState, u64, &str) -> embed::ImportMetaResolve,
+    ) {
+        self.op_state().put(crate::modules::ImportMetaHook(prepare));
+    }
+
     /// Install the asynchronous HostLoadImportedModule hook used by browser embedders. Returning
     /// `true` accepts the request; the embedder must later call [`Engine::finish_dynamic_module_load`]
     /// with the same id. Returning `false` lets the engine fall back to its synchronous loader.
@@ -1392,6 +1404,7 @@ pub mod embed {
         RetainedExternalMemory, RetainedMemory,
     };
     pub use crate::interpreter::ArrayBufferBytes;
+    pub use crate::modules::ImportMetaResolve;
     pub use crate::scope::{
         BigInt, Ctx, EvalError, HostJobContextEnter, HostJobContextLeave, IndexedLength,
         IndexedNames, JsString, NamedMembership, NativeCaptureFn, NativeFn, Object, Symbol, Value,
@@ -2081,6 +2094,59 @@ mod iterator_result_tests;
 mod module_host_context_tests {
     use super::*;
     use crate::bytecode::Tier;
+
+    #[test]
+    fn import_meta_resolver_binds_response_url_and_settings_before_coercion() {
+        use std::{cell::Cell, rc::Rc};
+        let mut engine = Engine::new();
+        let calls = Rc::new(Cell::new(0usize));
+        engine.op_state().put(calls.clone());
+        engine.set_import_meta_resolver(|state, context, url| {
+            let calls = state.get::<Rc<Cell<usize>>>().unwrap().clone();
+            let base = format!("{context}:{url}");
+            Box::new(move |text| {
+                calls.set(calls.get() + 1);
+                (text != "blocked").then(|| format!("{base}:{text}"))
+            })
+        });
+        engine.set_host_job_context(17);
+        engine.set_fetched_module_loader(|name, _, _| {
+            assert_eq!(name, "entry");
+            Some(FetchedModule {
+                request_url: "https://test.invalid/entry".into(),
+                response_url: Some("https://test.invalid/dir/final".into()),
+                source: "export default import.meta;".into(),
+            })
+        });
+        engine
+            .eval(
+                "import('entry').then(m => globalThis.meta = m.default)",
+                false,
+            )
+            .unwrap();
+        engine.set_host_job_context(39);
+        let test = r#"(() => {
+            const desc = Object.getOwnPropertyDescriptor(meta, 'resolve');
+            const {resolve} = meta;
+            meta.url = 'wrong';
+            delete meta.resolve;
+            let count = 0, marker = {};
+            try { resolve({toString(){throw marker}}); return false; }
+            catch(e) { if (e !== marker) return false; }
+            for (const value of [Symbol(), 'blocked']) {
+                try { resolve(value); return false; } catch(e) { if (!(e instanceof TypeError)) return false; }
+            }
+            try { new resolve('x'); return false; } catch(e) { if (!(e instanceof TypeError)) return false; }
+            return Object.getPrototypeOf(meta) === null && desc.configurable && desc.enumerable &&
+                desc.writable && resolve.name === 'resolve' && resolve.length === 1 &&
+                Object.getPrototypeOf(resolve) === Function.prototype &&
+                resolve.call(null, {toString(){count++;return './a'}}) === '17:https://test.invalid/dir/final:./a' &&
+                resolve() === '17:https://test.invalid/dir/final:undefined' && count === 1 &&
+                resolve('\u{10FFFF}\uD800') === '17:https://test.invalid/dir/final:\u{10FFFF}\uFFFD';
+        })()"#;
+        assert!(matches!(engine.eval(test, false), Ok(Completion::Value(v)) if v == "true"));
+        assert_eq!(calls.get(), 4);
+    }
 
     #[test]
     fn module_preparation_defers_loading_and_uses_the_response_url() {

@@ -42,6 +42,14 @@ impl From<(String, String)> for FetchedModule {
 
 pub(crate) type ModuleLoader = dyn Fn(&str, &str, Option<&str>) -> Option<FetchedModule>;
 
+/// A host's synchronous, resolution-only operation bound to one module script.
+/// It may retain native state such as a shared import map, never JavaScript values.
+#[cfg(feature = "embed")]
+pub type ImportMetaResolve = Box<dyn Fn(&str) -> Option<String>>;
+
+#[cfg(feature = "embed")]
+pub(crate) struct ImportMetaHook(pub fn(&mut crate::host::OpState, u64, &str) -> ImportMetaResolve);
+
 // One Engine can host more than one HTML environment settings object. The
 // embedder's opaque host-job context is therefore part of the module-map key,
 // while loaders only see the public referrer. Context zero keeps the historical spelling so standalone
@@ -749,7 +757,7 @@ impl Interp {
         let ns_obj = Object::new(None);
         let ns = Value::Obj(ns_obj);
         self.modules.insert(key.to_string(), ns);
-        let meta = self.build_import_meta(referrer);
+        let meta = self.build_import_meta(key, referrer);
         // `import.meta` resolves lexically: a function exported from this module keeps seeing
         // this module's object no matter who calls it.
         crate::eval::bind(&env, "%importmeta%", meta);
@@ -938,19 +946,50 @@ impl Interp {
         }
     }
 
-    /// Build a module's `import.meta` object (`{ url, filename?, dirname? }`, extensible, no
-    /// prototype). For a file-backed module the `url` is a `file://` URL (as Node's is, so
-    /// `new URL(rel, import.meta.url)` resolves), and `filename`/`dirname` (Node 20.11+) are the
-    /// plain paths.
-    fn build_import_meta(&mut self, key: &str) -> Value {
+    /// ECMA-262 #sec-meta-properties-runtime-semantics-evaluation and HTML
+    /// #hostgetimportmetaproperties. The request key carries the script's settings
+    /// context. Its response URL is the public base even across a redirect.
+    fn build_import_meta(&mut self, _request_key: &str, referrer: &str) -> Value {
+        let url = module_meta_url(referrer);
+        #[cfg(feature = "embed")]
+        let resolver = self
+            .host::<ImportMetaHook>()
+            .map(|hook| hook.0)
+            .map(|prepare| {
+                let context = module_map_context(_request_key);
+                let resolve = self.with_host_callback(|i| prepare(i.op_state(), context, &url));
+                self.new_native_fn(
+                    "resolve",
+                    1,
+                    Rc::new(move |i, _, args| {
+                        // ToString may run script or throw. Do it before entering host code.
+                        let value = i
+                            .to_string(args.first().unwrap_or(&Value::Undefined))
+                            .map_err(crate::interpreter::abrupt_value)?;
+                        let text = crate::jstr::to_text_cow(value.text());
+                        let result = i.with_host_callback(|_| resolve(&text));
+                        result
+                            .map(|s| Value::lstr(crate::jstr::from_text(&s).as_ref()))
+                            .ok_or_else(|| {
+                                i.make_error("TypeError", "Cannot resolve module specifier")
+                            })
+                    }),
+                    crate::value::NativeCaptures::None,
+                )
+            });
         let meta = Object::new(None);
-        let url = module_meta_url(key);
-        let key = module_map_url(key);
+        let key = module_map_url(referrer);
         let is_path = key.starts_with('/');
         {
             let mut b = meta.borrow_mut();
             b.props
                 .insert("url", Property::data(Value::lstr(url), true, true, true));
+            #[cfg(feature = "embed")]
+            if let Some(resolve) = resolver {
+                b.props
+                    .insert("resolve", Property::data(resolve, true, true, true));
+            }
+            // File-backed standalone modules also expose the Node-style plain paths.
             if is_path {
                 b.props.insert(
                     "filename",
