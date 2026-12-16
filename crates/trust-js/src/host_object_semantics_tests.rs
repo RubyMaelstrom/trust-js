@@ -210,6 +210,33 @@ fn host_global_receiver_forwards_to_the_active_realm_and_preserves_receiver() {
             function read(o) { return o.generation }
             check(child.eval("this")===child && child.Function("return this")()===child, "this");
             check(child.eval("globalThis===this && this[0]==='first' && !Reflect.set(this,1,0)"),"local");
+            // One optimized property site before/after accessor
+            // redefinition, mixed with an author Proxy and retargeted
+            // while its defining function remains in the first Realm.
+            const access = child.eval(`
+                (w => {
+                    function access(o, v) { "use strict"; o.hot=v; return o.hot }
+                    const wrapped = new Proxy(w, {get(t,p,r) {
+                        return p==="hot" ? Reflect.get(t,p,r)+1 : Reflect.get(t,p,r)
+                    }});
+                    for(let i=0;i<64;i++) {
+                        if(access(w,i)!==i || access(wrapped,i)!==i+1)
+                            throw Error("cached data");
+                    }
+                    let seen;
+                    Object.defineProperty(w,"hot", {
+                        get() { return this===w ? seen : -1 },
+                        set(v) { if(this===w) seen=v+2 },
+                        configurable:true
+                    });
+                    for(let i=0;i<64;i++) if(access(w,i)!==i+2) throw Error("cached accessor");
+                    Object.defineProperty(w,"hot",{value:99,writable:false,configurable:true});
+                    try { access(w,0); throw Error("read only") }
+                    catch(e) { if(!(e instanceof TypeError)) throw e }
+                    if(!delete w.hot || access(w,42)!==42) throw Error("delete");
+                    return access;
+                })(this)
+            `);
             const changeOld = child.eval(`
                 var perDocument = 1;
                 var setter;
@@ -275,6 +302,7 @@ fn host_global_receiver_forwards_to_the_active_realm_and_preserves_receiver() {
             check(child===keep && child.eval("this")===keep && child.globalThis===keep, "retarget");
             check(changeOld().join()==="2,true,number,1,7" && keep.perDocument===undefined,"old bindings");
             check(!("newImplicit" in keep) && !("setting" in keep),"implicit binding");
+            check(access(keep,123)===123 && keep.hot===123, "retargeted site");
             check(keep.associated===2, "current global");
             check(!Object.hasOwn(keep,"fixed") && keep.fixed===undefined, "retired");
             for(let i=0;i<64;i++) check(read(keep)===2 && read(wrapper)===2,"replacement");

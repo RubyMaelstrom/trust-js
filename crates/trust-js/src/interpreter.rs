@@ -8356,6 +8356,21 @@ impl Interp {
         Some(value)
     }
 
+    /// HTML #windowproxy-get and #windowproxy-set permit ordinary
+    /// processing of non-index keys on this Realm's own active Window.
+    /// Check the target every time: the same host forwarder may later
+    /// resolve to a different Realm or a restricted cross-origin view.
+    #[cfg(feature = "embed")]
+    #[inline]
+    fn forwards_to_local_global(&self, kind: &ObjectKind) -> bool {
+        kind.proxy().is_some_and(|p| {
+            p.handler.is_undefined()
+                && p.target
+                    .as_obj()
+                    .is_some_and(|o| Gc::ptr_eq(&o, &self.global))
+        })
+    }
+
     /// Destination for an untrapped essential internal method. An
     /// ordinary Proxy keeps the exact target selected by §10.5, even if
     /// a getter revoked it in the meantime. For a host global, named
@@ -11796,6 +11811,25 @@ impl Interp {
                     {
                         // An uncacheable receiver or chain: the site is generic (W4 step 5).
                         self.ic_mark_generic(cache);
+                        // The ordinary object cache cannot describe a
+                        // retargetable receiver. Resolve its own live slot
+                        // directly, without publishing the target shape as
+                        // the proxy's. finish_cached_get keeps the original
+                        // receiver for accessors. Indices declined above.
+                        #[cfg(feature = "embed")]
+                        if depth == 0 && self.forwards_to_local_global(&b.kind) {
+                            let global = self.global.borrow();
+                            if global.ic_plain() {
+                                let slot = global.props.slot_of_key(key?)?;
+                                return self.snapshot_cached_get(
+                                    global.props.slot_at(slot)?,
+                                    name,
+                                    global.props.shape(),
+                                    0,
+                                    false,
+                                );
+                            }
+                        }
                         return None;
                     }
                     typed_receiver = true;
@@ -12306,6 +12340,24 @@ impl Interp {
         // side-table object) makes the site generic (W4 step 5).
         if !b.kind.is_ordinary() || !b.ic_plain() {
             self.ic_mark_generic(cache);
+            // A writable own data property on the current raw
+            // global is also the receiver's writable own descriptor.
+            // Update through the normal barrier and report to any
+            // global fuse, without caching a slot across navigations.
+            #[cfg(feature = "embed")]
+            if key.as_index().is_none() && self.forwards_to_local_global(&b.kind) {
+                drop(b);
+                let mut global = self.global.borrow_mut();
+                if global.ic_plain() {
+                    if let Some(slot) = global.props.slot_of_key(key) {
+                        let p = global.props.property_at(slot).unwrap();
+                        if !p.accessor() && p.writable() {
+                            global.props.set_value_at(slot, *v);
+                            return IcSet::Stored;
+                        }
+                    }
+                }
+            }
             return IcSet::Miss;
         }
         // Shape fast path (own writable data property), every way: a shape match means `slot`
