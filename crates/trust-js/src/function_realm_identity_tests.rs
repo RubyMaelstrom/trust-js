@@ -93,3 +93,44 @@ fn function_realm_identity_survives_host_environment_and_prototype_changes() {
         engine.interp.gc_collect();
     }
 }
+
+#[cfg(feature = "embed")]
+#[test]
+fn callback_object_global_preserves_the_proxy_creation_global_without_traps() {
+    for tier in TIERS {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(0);
+        let foreign = engine.interp.create_realm();
+        set_global(&mut engine.interp, "foreign", foreign);
+        engine
+            .interp
+            .def_method(&engine.interp.global, "callbackGlobal", 1, |i, _, args| {
+                Ok(i.callback_object_global(&args[0]))
+            });
+        eval(
+            &mut engine,
+            r#"
+            globalThis.callbackHits = 0;
+            const traps = {
+                getPrototypeOf() { callbackHits++; throw Error("getPrototypeOf"); },
+                get() { callbackHits++; throw Error("get"); }
+            };
+            const plain = new foreign.Object();
+            const fn = foreign.Function("return true");
+            Object.setPrototypeOf(fn, null);
+            const a = foreign.Proxy.revocable(() => 1, traps);
+            const b = foreign.Proxy.revocable({}, traps);
+            const c = new Proxy(plain, traps);
+            const globals = () => callbackGlobal(plain) === foreign &&
+                callbackGlobal(fn) === foreign && callbackGlobal(a.proxy) === foreign &&
+                callbackGlobal(b.proxy) === foreign && callbackGlobal(c) === globalThis &&
+                callbackGlobal(Object.create(null)) === globalThis && callbackHits === 0;
+            if (!globals()) throw Error("association");
+            a.revoke(); b.revoke();
+        "#,
+        );
+        engine.collect_garbage_at_idle();
+        assert_eq!(eval(&mut engine, "globals()"), "true", "{tier:?}");
+    }
+}

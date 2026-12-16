@@ -8825,6 +8825,51 @@ impl Interp {
         self.new_target
     }
 
+    /// Web IDL #dfn-associated-realm, #call-a-user-objects-operation.
+    /// Dispatch a callback interface in its object's Realm. In particular,
+    /// a proxy must reach its own [[Get]] or [[Call]] there, even if it
+    /// has since been revoked. No proxy traps or property lookups here.
+    ///
+    /// The association for ordinary objects is underspecified. Our shapes
+    /// span Realms, so use the first intrinsic object prototype in the raw
+    /// chain. A missing marker leaves the operation in its current Realm.
+    /// This fallback is for callback conversion, never access control.
+    #[cfg(feature = "embed")]
+    pub(crate) fn callback_object_global(&self, value: &Value) -> Value {
+        let Some(object) = value.as_obj() else {
+            return Value::Undefined;
+        };
+        if let ObjectKind::Proxy(proxy) = &object.borrow().kind {
+            return proxy.creation_global;
+        }
+        if let Some((owner, key)) = self.callable_home(&object) {
+            return self.with_realm_view(owner, |it| {
+                it.realms
+                    .get(&key)
+                    .map_or_else(|| it.global_this(), |r| Value::Obj(r.global))
+            });
+        }
+        if self.multi_realm() {
+            let mut cursor = object;
+            for _ in 0..64 {
+                if Gc::ptr_eq(&cursor, &self.object_proto) {
+                    break;
+                }
+                for realm in self.realms.values() {
+                    if Gc::ptr_eq(&cursor, &realm.object_proto) {
+                        return Value::Obj(realm.global);
+                    }
+                }
+                let parent = cursor.borrow().proto;
+                let Some(parent) = parent else {
+                    break;
+                };
+                cursor = parent;
+            }
+        }
+        self.global_this()
+    }
+
     /// GetFunctionRealm for host bindings which implement constructor prototype
     /// fallback (for example Web IDL's interface object creation). This follows
     /// bound/proxy targets, checks revocation, and does not read author properties.

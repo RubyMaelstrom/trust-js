@@ -1945,7 +1945,7 @@ pub(crate) fn jit_layout(sample: &Gc) -> JitLayout {
     let (proxy_target, proxy_handler, proxy_valid) = {
         let target = Value::Num(17.0);
         let handler = Value::Bool(true);
-        let proxy = ObjectKind::new_proxy(target, handler);
+        let proxy = ObjectKind::new_proxy(target, handler, Value::Null);
         let words = callable_words(&proxy);
         let target_off = offset_of!(ProxyData, target);
         let handler_off = offset_of!(ProxyData, handler);
@@ -2394,6 +2394,11 @@ const _: () = assert!(KIND_PROXY_TAG == 1 << KIND_PROXY_BIT);
 /// Both values are edges of the proxy, traced with it; revocation writes the handler through the
 /// object's mutable borrow, which records the write in its card.
 pub(crate) struct ProxyData {
+    /// Web IDL #dfn-associated-realm. ProxyCreate can run in a
+    /// different Realm from the target and handler. Keep this
+    /// association even after revocation, for callback interfaces.
+    #[cfg(feature = "embed")]
+    pub(crate) creation_global: Value,
     pub(crate) target: Value,
     pub(crate) handler: Value,
     pub(crate) callable: bool,
@@ -2692,9 +2697,11 @@ impl ObjectKind {
     }
 
     /// ProxyCreate's kind: a proxy of `target` with `handler`, callable when `target` is.
-    pub(crate) fn new_proxy(target: Value, handler: Value) -> ObjectKind {
+    pub(crate) fn new_proxy(target: Value, handler: Value, _global: Value) -> ObjectKind {
         let callable = target.is_callable();
         ObjectKind::Proxy(crate::gc_storage::PayloadBox::new(ProxyData {
+            #[cfg(feature = "embed")]
+            creation_global: _global,
             target,
             handler,
             callable,
@@ -4557,6 +4564,8 @@ impl Object {
                 PayloadBox::trace(proxy, sink);
                 sink.value(&proxy.target);
                 sink.value(&proxy.handler);
+                #[cfg(feature = "embed")]
+                sink.value(&proxy.creation_global);
             }
             // The payload cell alone: the keys are weak, and the collector registers the values
             // as ephemerons (`Marking::ephemerons`).

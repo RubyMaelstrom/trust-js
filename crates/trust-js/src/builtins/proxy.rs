@@ -24,7 +24,7 @@ fn make_proxy(i: &mut Interp, target: Value, handler: Value) -> Result<Value, Va
         proxy.set_constructor(is_constructor_value(&target));
         // Its behavior is its kind's: the property caches stay off it.
         proxy.set_ic_plain(false);
-        proxy.kind = ObjectKind::new_proxy(target, handler);
+        proxy.kind = ObjectKind::new_proxy(target, handler, i.global_this());
     }
     Ok(Value::Obj(obj))
 }

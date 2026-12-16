@@ -1633,6 +1633,14 @@ impl<'s> Ctx<'s> {
         Value::from_internal(self.interp.constructor_new_target())
     }
 
+    /// Web IDL callback interface association. This never calls
+    /// author code or checks a proxy for revocation. Ordinary objects
+    /// use the Realm of their intrinsic prototype when available.
+    /// This is not an authority or an origin check.
+    pub fn callback_object_global(&self, object: &Value<'s>) -> Value<'s> {
+        Value::from_internal(self.interp.callback_object_global(object.as_internal()))
+    }
+
     /// GetFunctionRealm's global, for host bindings implementing constructor prototype fallback.
     pub fn callable_realm_global(&mut self, function: &Value<'s>) -> Result<Value<'s>, Value<'s>> {
         thrown(self.it().callable_realm_global(function.as_internal()))
