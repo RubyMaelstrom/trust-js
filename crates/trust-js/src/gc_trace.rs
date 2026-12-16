@@ -794,7 +794,7 @@ impl GcTrace for crate::interpreter::HostIndexedProperties {
     fn trace_gc(&self, sink: &mut dyn GcSink) {
         let crate::interpreter::HostIndexedProperties {
             length: _,
-            frozen: _,
+            mode: _,
             source,
             live,
         } = self;

@@ -736,12 +736,21 @@ pub struct AgentChannels {
 /// This is the native representation of Web IDL's legacy platform-object indexed properties for
 /// collection interfaces such as `NodeList`. The values remain lazy: the getter is called only
 /// when Web IDL's `LegacyPlatformObjectGetOwnProperty` algorithm observes a supported index.
+/// Web IDL property behavior. A live getter can also dispatch writes
+/// and named deletions. A static view can cache its materialized values.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostIndexMode {
+    ReadOnly,
+    Writable,
+    Frozen,
+}
+
 #[derive(Clone)]
 pub(crate) struct HostIndexedProperties {
     pub(crate) length: u32,
     /// Initially a getter. A static view may substitute its complete
     /// frozen dense Array once, without allocating a second side slot.
-    pub(crate) frozen: bool,
+    pub(crate) mode: HostIndexMode,
     pub(crate) source: Value,
     pub(crate) live: Option<Rc<HostIndexedLive>>,
 }
@@ -8890,7 +8899,7 @@ impl Interp {
             ptr,
             HostIndexedProperties {
                 length,
-                frozen: false,
+                mode: HostIndexMode::ReadOnly,
                 source: getter,
                 live: None,
             },
@@ -9570,7 +9579,7 @@ impl Interp {
             ptr,
             HostIndexedProperties {
                 length: 0,
-                frozen: false,
+                mode: HostIndexMode::ReadOnly,
                 source: getter,
                 live: Some(Rc::new(HostIndexedLive {
                     overriding: None,
@@ -12571,7 +12580,7 @@ impl Interp {
             return Ok(None);
         }
         let source = properties.source;
-        if properties.frozen {
+        if properties.mode == HostIndexMode::Frozen {
             let array = source
                 .as_obj()
                 .expect("a frozen indexed view holds an Array");
@@ -13867,12 +13876,35 @@ impl Interp {
                         }
                     }
                 }
+                // Web IDL #legacy-platform-object-set, before [[GetOwnProperty]].
+                // A write inherited through the prototype chain has a
+                // different receiver and must not invoke this object's setter.
+                if tables
+                    && receiver.as_obj().is_some_and(|r| Gc::ptr_eq(&o, &r))
+                    && self.host_setter_for(&o, key).is_some()
+                {
+                    if let Some(trace) = trace.as_deref_mut() {
+                        trace.record(
+                            crate::feedback::PropertyOutcome::Exotic,
+                            Some(o.borrow().props.shape()),
+                            depth,
+                            None,
+                        );
+                    }
+                    self.invoke_host_setter(&o, key, value)?;
+                    return Ok(true);
+                }
                 // Web IDL legacy platform object [[Set]] first obtains the indexed own descriptor.
                 // A supported read-only index therefore runs its getter and then rejects the write.
                 if tables
                     && self.host_indexed_array_key(&o, key)
                     && self.host_indexed_own_value(&o, key)?.is_some()
                 {
+                    if self.host_setter_for(&o, key).is_some() {
+                        // A supported index yields a writable own data
+                        // descriptor. Define on the actual receiver.
+                        break;
+                    }
                     if let Some(trace) = trace.as_deref_mut() {
                         trace.record(
                             crate::feedback::PropertyOutcome::Exotic,
@@ -14064,6 +14096,18 @@ impl Interp {
         // OrdinarySet ultimately creates an own property through the receiver's
         // [[DefineOwnProperty]]. A read-only Web IDL collection rejects every array-index key,
         // including currently unsupported indices.
+        if !obj.borrow().ic_plain() && self.host_setter_for(&obj, key).is_some() {
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.record(
+                    crate::feedback::PropertyOutcome::Exotic,
+                    Some(obj.borrow().props.shape()),
+                    depth,
+                    None,
+                );
+            }
+            self.invoke_host_setter(&obj, key, value)?;
+            return Ok(true);
+        }
         if self.host_indexed_array_key(&obj, key) || self.host_named_reject_define(&obj, key) {
             if let Some(trace) = trace.as_deref_mut() {
                 trace.record(

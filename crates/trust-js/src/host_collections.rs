@@ -2,6 +2,7 @@
 //! #dfn-named-property-visibility). Native membership queries have no JS
 //! effects; indexed/named value getters remain ordinary traced callables.
 
+use crate::interpreter::HostIndexMode;
 use crate::interpreter::{Abrupt, Interp};
 use crate::value::ValueView;
 use crate::value::{Gc, Value};
@@ -23,7 +24,7 @@ impl Interp {
         let Some(properties) = self.host_indexed.get(&key) else {
             return false;
         };
-        if properties.live.is_some() || properties.frozen {
+        if properties.live.is_some() || properties.mode != HostIndexMode::ReadOnly {
             return false;
         }
         let body = array.borrow();
@@ -43,7 +44,7 @@ impl Interp {
             .get_mut(&self.gc_heap, &key)
             .expect("checked indexed view");
         properties.source = *values;
-        properties.frozen = true;
+        properties.mode = HostIndexMode::Frozen;
         true
     }
 
@@ -53,10 +54,85 @@ impl Interp {
             return None;
         }
         let view = self.host_indexed.get(&(Gc::as_ptr(object) as usize))?;
-        if !view.frozen {
+        if view.mode != HostIndexMode::Frozen {
             return None;
         }
         Some((view.source.as_obj()?, view.length))
+    }
+
+    #[cfg(feature = "embed")]
+    pub(crate) fn enable_live_property_setter(&mut self, target: &Value) -> Result<(), Value> {
+        if let Some(object) = target.as_obj() {
+            let key = Gc::as_ptr(&object) as usize;
+            if let Some(view) = self.host_indexed.get_mut(&self.gc_heap, &key) {
+                if view.mode == HostIndexMode::ReadOnly && view.live.is_some() {
+                    view.mode = HostIndexMode::Writable;
+                    return Ok(());
+                }
+            }
+        }
+        Err(self.make_error("TypeError", "expected a live read-only property view"))
+    }
+
+    /// Web IDL #invoke-named-setter / #invoke-indexed-setter. A named-only
+    /// platform object also treats canonical array indices as string names.
+    /// An indexed collection's non-index named properties stay read-only.
+    pub(crate) fn host_setter_for(&self, object: &Gc, key: &str) -> Option<(Value, Option<u32>)> {
+        if self.host_indexed.is_empty() || Self::is_sym_key(key) {
+            return None;
+        }
+        let view = self.host_indexed.get(&(Gc::as_ptr(object) as usize))?;
+        if view.mode != HostIndexMode::Writable {
+            return None;
+        }
+        if view.live.as_ref()?.overriding.is_some() {
+            Some((view.source, None))
+        } else {
+            Some((view.source, Some(crate::value::canonical_index(key)?)))
+        }
+    }
+
+    pub(crate) fn invoke_host_setter(
+        &mut self,
+        object: &Gc,
+        key: &str,
+        value: Value,
+    ) -> Result<(), Abrupt> {
+        let (callback, index) = self
+            .host_setter_for(object, key)
+            .expect("checked host setter");
+        let key = match index {
+            Some(index) => Value::Num(index as f64),
+            None => crate::value::string_key_value(key),
+        };
+        self.call_callback(callback, Value::Obj(*object), &[key, value])
+            .map(|_| ())
+    }
+
+    /// Web IDL #legacy-platform-object-delete. Only a visible named
+    /// property has a deleter. Unsupported names fall through to ordinary
+    /// deletion, and a getter without a deleter returns false.
+    pub(crate) fn host_named_delete(
+        &mut self,
+        object: &Gc,
+        key: &str,
+    ) -> Result<Option<bool>, Abrupt> {
+        if !self.host_named_visible(object, key)? {
+            return Ok(None);
+        }
+        let Some((callback, None)) = self.host_setter_for(object, key) else {
+            return Ok(Some(false));
+        };
+        self.call_callback(
+            callback,
+            Value::Obj(*object),
+            &[
+                crate::value::string_key_value(key),
+                Value::Undefined,
+                Value::Bool(true),
+            ],
+        )?;
+        Ok(Some(true))
     }
 
     pub(crate) fn host_named_supported(&self, object: &Gc, key: &str) -> bool {
@@ -276,6 +352,118 @@ mod tests {
             .unwrap_or_else(|_| panic!("live collection installs"));
         });
         engine
+    }
+
+    #[test]
+    fn writable_live_properties_dispatch_only_the_relevant_web_idl_methods() {
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut engine = setup(tier);
+            engine.scope(|cx| {
+                let state = value(cx, "globalThis.namedState={length:3};namedState");
+                let named = value(
+                    cx,
+                    r#"
+                    globalThis.log=[];
+                    globalThis.namedView=Object.create({
+                        set hidden(v){throw Error('prototype setter')},
+                        set fresh(v){throw Error('creation setter')}
+                    }); namedView"#,
+                );
+                let callback = value(
+                    cx,
+                    r#"(function(key,v,del) {
+                    if(this!==namedView || typeof key!=='string')throw Error('named receiver');
+                    if(arguments.length===1)return namedState[key];
+                    if(del){log.push('delete '+key);namedState.length=0;return;}
+                    if(v==='throw')throw Error('aborted');
+                    log.push('set '+key);
+                    namedState[key]=v;
+                })"#,
+                );
+                cx.install_overriding_named_properties(
+                    &named,
+                    state,
+                    names,
+                    |cx, s, k| length(cx, s) != 0 && matches!(k, "named" | "hidden" | "99"),
+                    callback,
+                )
+                .unwrap_or_else(|_| panic!("install names"));
+                cx.enable_live_property_setter(&named)
+                    .unwrap_or_else(|_| panic!("named setter"));
+                assert!(cx.enable_live_property_setter(&named).is_err());
+                let indexed = value(
+                    cx,
+                    "globalThis.indexedView=Object.create({set 0(v){throw 1}});indexedView",
+                );
+                let state = value(cx, "globalThis.indexedState={length:0};indexedState");
+                let callback = value(
+                    cx,
+                    r#"(function(key,v) {
+                    if(this!==indexedView || typeof key!=='number')throw Error('index receiver');
+                    if(arguments.length===1)return indexedState[key];
+                    indexedState.length=Math.max(indexedState.length,key+1);
+                    indexedState[key]=v;
+                })"#,
+                );
+                let named_getter = value(cx, "()=>42");
+                cx.install_live_readonly_indexed_properties(
+                    &indexed,
+                    state,
+                    length,
+                    callback,
+                    Some((names, named_getter)),
+                )
+                .unwrap_or_else(|_| panic!("install indices"));
+                cx.enable_live_property_setter(&indexed)
+                    .unwrap_or_else(|_| panic!("index setter"));
+                cx.collect_garbage_for_host();
+            });
+            let result = run(
+                &mut engine,
+                r#"(() => {
+                "use strict";
+                const n=namedView, c=indexedView;
+                const check=(v,msg)=>{if(!v)throw Error(msg)};
+                const desc=(o,k,v)=>{
+                    const d=Object.getOwnPropertyDescriptor(o,k);
+                    check(d && d.writable && d.enumerable && d.configurable && d.value===v,'descriptor '+k);
+                };
+                for(const [o,k] of [[n,"named"],[c,"0"]]){
+                    check(!Reflect.defineProperty(o,k,{get(){}}),'getter');
+                    check(!Reflect.defineProperty(o,k,{set(v){}}),'setter');
+                    check(!Reflect.defineProperty(o,k,{configurable:true}),'generic');
+                    check(Reflect.defineProperty(o,k,{value:7,writable:false,enumerable:false,configurable:false}),'define');
+                    desc(o,k,7);
+                    check(Reflect.set(o,k,8),'reflect');
+                    desc(o,k,8);
+                    const own={};check(Reflect.set(o,k,12,own),'foreign receiver');
+                    check(o[k]===8 && own[k]===12,'foreign set');
+                    const child=Object.create(o);child[k]=13;
+                    check(o[k]===8 && child[k]===13,'inherited set');
+                    check(Reflect.set({},k,14,o),'receiver define');
+                    desc(o,k,14);
+                    const s=Symbol();o[s]=19;check(o[s]===19 && delete o[s],'symbol');
+                    check(!Reflect.preventExtensions(o),'prevent extensions');
+                }
+                check(!Reflect.deleteProperty(c,'0') && Reflect.deleteProperty(c,'4'),'delete indices');
+                c[2]=21;desc(c,2,21);
+                check(!Reflect.defineProperty(c,'named',{value:55}) && c.named===42,'readonly named');
+                n.hidden=30;n[99]=40;n.fresh=22;
+                check(namedState.fresh===22 && n.hidden===30 && n[99]===40,'named setter');
+                try { n.hidden='throw';throw Error('expected exception') } catch(e){check(e.message==='aborted','abrupt')}
+                check(delete n.hidden && !Object.hasOwn(n,'named'),'delete named');
+                check(delete n.hidden,'absent');
+                namedState.length=3;
+                check(Reflect.deleteProperty(n,'99') && !Object.hasOwn(n,'99'),'reflect delete');
+                return log.join('|');
+            })()"#,
+            );
+            assert_eq!(
+                result,
+                "set named|set named|set named|set hidden|set 99|set fresh|delete hidden|delete 99",
+                "{tier:?}"
+            );
+        }
     }
 
     #[test]

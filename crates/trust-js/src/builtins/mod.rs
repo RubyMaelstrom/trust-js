@@ -971,7 +971,7 @@ pub(crate) fn object_get_own_property(
     if let Some(value) = ab(i.host_indexed_own_value(o, key))? {
         return Ok(Some(Property::data(
             value,
-            false,
+            i.host_setter_for(o, key).is_some(),
             i.host_property_enumerable(o, key),
             true,
         )));
@@ -1776,9 +1776,20 @@ pub(crate) fn reflect_ordinary_set(
             ValueView::Obj(o) => *o,
             _ => return Ok(false),
         };
+        if !obj.borrow().ic_plain()
+            && i.host_setter_for(&obj, key).is_some()
+            && receiver.as_obj().is_some_and(|r| Gc::ptr_eq(&r, &obj))
+        {
+            ab(i.invoke_host_setter(&obj, key, value))?;
+            return Ok(true);
+        }
         if i.host_indexed_array_key(&obj, key) && ab(i.host_indexed_own_value(&obj, key))?.is_some()
         {
-            return Ok(false);
+            return if i.host_setter_for(&obj, key).is_some() {
+                reflect_define_on_receiver(i, receiver, key, value)
+            } else {
+                Ok(false)
+            };
         }
         let own = obj
             .borrow()
@@ -1854,6 +1865,10 @@ pub(crate) fn reflect_define_on_receiver(
                 _ => Ok(false),
             };
         }
+    }
+    if !ro.borrow().ic_plain() && i.host_setter_for(&ro, key).is_some() {
+        ab(i.invoke_host_setter(&ro, key, value))?;
+        return Ok(true);
     }
     if i.host_indexed_array_key(&ro, key) || i.host_named_reject_define(&ro, key) {
         return Ok(false);
@@ -2000,7 +2015,10 @@ fn delete_or_throw(i: &mut Interp, holder: &Value, key: &str) -> Result<(), Valu
             }
             return Ok(());
         }
-        if ab(i.host_named_visible(o, key))? {
+        if let Some(deleted) = ab(i.host_named_delete(o, key))? {
+            if deleted {
+                return Ok(());
+            }
             return Err(i.make_error(
                 "TypeError",
                 format!(
@@ -5504,6 +5522,16 @@ fn define_own_property_ordinary(
             crate::value::TaIndex::Exotic => return Ok(false),
             crate::value::TaIndex::Ordinary => {}
         }
+    }
+    // Web IDL #legacy-platform-object-defineownproperty. Descriptors
+    // for a property setter must be data descriptors. Descriptor flags
+    // do not change the attributes of these virtual own properties.
+    if !o.borrow().ic_plain() && i.host_setter_for(o, key).is_some() {
+        if !d.is_data() {
+            return Ok(false);
+        }
+        i.invoke_host_setter(o, key, d.value.unwrap_or(Value::Undefined))?;
+        return Ok(true);
     }
     // Web IDL legacy platform object [[DefineOwnProperty]] rejects every array-index key when
     // the interface has an indexed getter but no indexed setter, supported or not.

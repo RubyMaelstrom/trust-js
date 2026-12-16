@@ -3671,7 +3671,7 @@ mod tests {
             identity,
             crate::interpreter::HostIndexedProperties {
                 length: 1,
-                frozen: false,
+                mode: crate::interpreter::HostIndexMode::ReadOnly,
                 source: Value::lstr("host indexed getter payload"),
                 live: None,
             },

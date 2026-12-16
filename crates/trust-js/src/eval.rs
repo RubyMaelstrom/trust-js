@@ -7952,11 +7952,11 @@ impl Interp {
                         }
                         return Ok(Value::Bool(ok));
                     }
-                    if self.host_named_visible(o, prop)? {
-                        if strict {
+                    if let Some(deleted) = self.host_named_delete(o, prop)? {
+                        if strict && !deleted {
                             return Err(self.throw("TypeError", "cannot delete named property"));
                         }
-                        return Ok(Value::Bool(false));
+                        return Ok(Value::Bool(deleted));
                     }
                     let configurable = o
                         .borrow()
@@ -8036,8 +8036,8 @@ impl Interp {
                         // an inherited one is untouched and reports true per OrdinaryDelete).
                         let (wobj, o) = (*wobj, o);
                         if self.with_has_binding(&wobj, name)? {
-                            if self.host_named_visible(&o, name)? {
-                                return Ok(Value::Bool(false));
+                            if let Some(deleted) = self.host_named_delete(&o, name)? {
+                                return Ok(Value::Bool(deleted));
                             }
                             let configurable = o
                                 .borrow()

@@ -281,7 +281,7 @@ fn table_writes() -> [TableWrite; 8] {
                     owner,
                     HostIndexedProperties {
                         length: 0,
-                        frozen: false,
+                        mode: crate::interpreter::HostIndexMode::ReadOnly,
                         source: Value::Obj(young),
                         live: None,
                     },

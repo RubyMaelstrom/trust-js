@@ -1263,6 +1263,19 @@ impl<'s> Ctx<'s> {
             .map_err(Value::from_internal)
     }
 
+    /// Enable the setter of a freshly installed live property view.
+    /// For an indexed view, the indexed getter callback now receives
+    /// (index, value) for writes. Its optional named getter remains
+    /// read-only. For an overriding named-only view, the getter also
+    /// receives (name, value) for writes and (name, undefined, true)
+    /// for a supported named deletion. Return values are ignored and
+    /// exceptions propagate. The one-argument form still reads a value.
+    pub fn enable_live_property_setter(&mut self, target: &Value<'s>) -> Result<(), Value<'s>> {
+        self.it()
+            .enable_live_property_setter(target.as_internal())
+            .map_err(Value::from_internal)
+    }
+
     /// Create a minimal callable `[[IsHTMLDDA]]` exotic (Annex B.3.6), as test262's
     /// `$262.IsHTMLDDA` specifies.
     pub fn make_html_dda(&mut self) -> Value<'s> {

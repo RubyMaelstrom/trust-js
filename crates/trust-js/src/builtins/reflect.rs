@@ -109,8 +109,8 @@ pub(super) fn install_reflect(it: &mut Interp) {
                     .is_some_and(|index| index < i.host_indexed_len(&o).unwrap_or(0));
                 return Ok(Value::Bool(!supported));
             }
-            if ab(i.host_named_visible(&o, &key))? {
-                return Ok(Value::Bool(false));
+            if let Some(deleted) = ab(i.host_named_delete(&o, &key))? {
+                return Ok(Value::Bool(deleted));
             }
             let configurable = o
                 .borrow()
