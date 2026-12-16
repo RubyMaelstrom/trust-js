@@ -8498,6 +8498,19 @@ impl Interp {
         })
     }
 
+    /// HTML #prepare-to-run-script pushes the script's Realm execution
+    /// context even during reentrant evaluation (e.g. an inserted script).
+    /// Restore the surrounding entry on every completion. PerformEval and
+    /// resumed ECMAScript contexts instead keep the host entry below.
+    pub(crate) fn with_script_evaluation<R>(
+        &mut self,
+        operation: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let realm = Gc::as_ptr(&self.global) as usize;
+        let script = Some((realm, self.fn_frames.len()));
+        self.with_entry_context(script, Some(realm), operation)
+    }
+
     pub(crate) fn with_script_entry<R>(&mut self, operation: impl FnOnce(&mut Self) -> R) -> R {
         let host = self
             .host_entry_realm
@@ -20747,7 +20760,7 @@ impl Interp {
             }
         }
         self.in_code(source, |this| {
-            this.with_script_entry(|this| this.run_program_body(body))
+            this.with_script_evaluation(|this| this.run_program_body(body))
         })
     }
 

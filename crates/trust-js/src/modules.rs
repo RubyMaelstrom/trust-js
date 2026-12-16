@@ -1701,7 +1701,7 @@ impl Interp {
         self.import_meta = Some(meta);
         self.strict = true;
         let result = self.in_code(Some(source), |this| {
-            this.with_script_entry(|this| this.run_stmt_list(&body, &env))
+            this.with_script_evaluation(|this| this.run_stmt_list(&body, &env))
         });
         self.import_meta = saved_meta;
         self.strict = saved_strict;
@@ -2056,7 +2056,7 @@ impl Interp {
         self.strict = true;
         self.module_recs.get_mut(key).unwrap().evaluating = true;
         let result = self.in_code(Some(source), |this| {
-            this.with_script_entry(|this| this.run_stmt_list(&body, &env))
+            this.with_script_evaluation(|this| this.run_stmt_list(&body, &env))
         });
         self.import_meta = saved_meta;
         self.strict = saved_strict;

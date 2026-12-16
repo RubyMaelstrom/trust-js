@@ -350,3 +350,54 @@ fn host_snapshot_frames_do_not_replace_the_author_script_caller() {
         }
     }
 }
+
+#[test]
+fn nested_classic_script_has_its_own_entry_until_return_or_throw() {
+    // HTML #prepare-to-run-script pushes a Realm execution context.
+    // PerformEval and ordinary calls do not push this host context.
+    for tier in [
+        crate::bytecode::Tier::Interp,
+        crate::bytecode::Tier::Bytecode,
+        crate::bytecode::Tier::Jit,
+    ] {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(0);
+        engine.define_global("entry", 0, |ctx, _, _| Ok(ctx.script_entry_global()));
+        engine.define_global("runClassic", 2, |ctx, _, args| {
+            let text = args[1].as_text().unwrap();
+            ctx.with_embed_realm(&args[0], |cx| {
+                match cx.eval_classic_script_interruptible(&text).unwrap() {
+                    Ok(value) => Ok(value),
+                    Err(crate::embed::EvalError::Throw(error)) => Err(error),
+                    Err(_) => panic!("unexpected interruption"),
+                }
+            })?
+        });
+        engine.scope(|cx| {
+            let root = cx.global_this();
+            let child = cx.create_embed_realm();
+            assert!(cx.member_set(&root, "child", child).is_ok());
+            assert!(cx.member_set(&child, "parent", root).is_ok());
+        });
+        let result = engine
+            .eval(
+                r#"
+            function throughParent() { return entry(); }
+            if (child.eval("parent.throughParent()") !== globalThis) throw "eval";
+            if (runClassic(child, "parent.throughParent()") !== child) throw "nested entry";
+            if (entry() !== globalThis) throw "normal restoration";
+            try { runClassic(child, "throw parent.throughParent()"); }
+            catch (e) { if (e !== child) throw "abrupt entry"; }
+            if (entry() !== globalThis) throw "abrupt restoration";
+            "ok"
+        "#,
+                false,
+            )
+            .unwrap();
+        match result {
+            crate::Completion::Value(value) => assert_eq!(value, "ok", "{tier:?}"),
+            crate::Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
+        }
+    }
+}
