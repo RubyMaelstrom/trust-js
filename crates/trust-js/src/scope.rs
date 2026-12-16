@@ -953,6 +953,18 @@ impl<'s> Ctx<'s> {
         Value::from_internal(self.it_ref().make_error(kind, message))
     }
 
+    /// An error located at the supplied source position, for example a
+    /// syntax error in a script that failed before evaluation. Offsets are
+    /// zero-based as for [`SourceOrigin`]. Normal stack limits apply.
+    pub fn make_error_at(
+        &self,
+        kind: &str,
+        message: impl Into<String>,
+        origin: &SourceOrigin<'_>,
+    ) -> Value<'s> {
+        Value::from_internal(self.it_ref().make_error_at(kind, message.into(), origin))
+    }
+
     /// [`Ctx::make_error`], to return as a native function's `Err`.
     pub fn throw(&self, kind: &str, message: impl Into<String>) -> Value<'s> {
         self.make_error(kind, message)

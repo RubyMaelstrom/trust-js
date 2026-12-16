@@ -2153,6 +2153,55 @@ mod module_host_context_tests {
     }
 
     #[test]
+    fn module_script_location_includes_failed_parse_before_the_caller() {
+        let mut engine = Engine::new();
+        engine.scope(|cx| {
+            cx.define_embed_global("load", 0, |ctx, _, _| {
+                Err(ctx.make_error_at(
+                    "SyntaxError",
+                    "invalid",
+                    &SourceOrigin {
+                        url: "https://e.invalid/broken.js",
+                        line: 3,
+                        column: 5,
+                    },
+                ))
+            });
+        });
+        for (limit, expected) in [
+            (0, "SyntaxError: invalid"),
+            (
+                1,
+                "SyntaxError: invalid\n    at https://e.invalid/broken.js:4:6",
+            ),
+        ] {
+            let js =
+                format!("Error.stackTraceLimit = {limit}; try {{load()}} catch(e) {{e.stack}}");
+            assert!(matches!(engine.eval(&js,false),Ok(Completion::Value(v)) if v==expected));
+        }
+        engine.scope(|cx| {
+            assert!(cx.eval_value("Error.stackTraceLimit = 3;").unwrap().is_ok());
+            let src = "\nconst = ;";
+            let url = "https://e.invalid/inline";
+            assert!(cx
+                .prepare_module_requests_at("broken", url, src, 4)
+                .is_empty());
+            let embed::EvalError::Throw(error) = cx
+                .eval_module_script_interruptible(src, "broken", Some(url))
+                .unwrap_err()
+            else {
+                panic!("expected SyntaxError")
+            };
+            let global = cx.global_this();
+            let stack = cx.member_get(&error, "stack").unwrap();
+            cx.member_set(&global, "where", stack).unwrap();
+        });
+        assert!(
+            matches!(engine.eval("where",false),Ok(Completion::Value(v)) if v.contains("at https://e.invalid/inline:6:1"))
+        );
+    }
+
+    #[test]
     fn module_script_location_uses_line_offset_without_error_formatting() {
         let mut engine = Engine::new();
         engine.scope(|cx| {

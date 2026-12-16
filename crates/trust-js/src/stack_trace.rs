@@ -1244,6 +1244,41 @@ impl Interp {
         }
     }
 
+    /// A resource can fail to parse before it has an execution context.
+    /// Keep its position ahead of the caller without retaining its text.
+    pub(crate) fn make_error_at(
+        &self,
+        kind: &str,
+        message: String,
+        origin: &SourceOrigin<'_>,
+    ) -> Value {
+        let error = self.make_error(kind, message);
+        if let Some(limit) = self.stack_trace_limit().filter(|limit| *limit > 0) {
+            let object = error.as_obj().expect("new Error");
+            if let ObjectKind::Error(Some(trace)) = &mut object.borrow_mut().kind {
+                trace.frames.truncate(limit - 1);
+                trace.frames.insert(
+                    0,
+                    Frame {
+                        kind: FrameKind::TopLevel,
+                        name: None,
+                        source: Some(ScriptSource::new(
+                            Rc::from(""),
+                            SourceKind::Script,
+                            Some(origin),
+                        )),
+                        position: 0,
+                        start: 0,
+                        depth: PLACED_DEPTH,
+                    },
+                );
+                trace.lines = None;
+                trace.settle_charge();
+            };
+        }
+        error
+    }
+
     /// Capture the current execution contexts, innermost first, for a new error. None when
     /// `Error.stackTraceLimit` is not a Number.
     pub(crate) fn capture_stack_trace(&self, skip: Skip) -> Option<Box<StackTrace>> {

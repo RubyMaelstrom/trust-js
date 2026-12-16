@@ -741,7 +741,14 @@ impl Interp {
             Err(error) => PreparedModule::Error {
                 text: text.into_owned(),
                 response_url: base.to_owned(),
-                error: self.make_error("SyntaxError", error.message),
+                error: self.make_error_at(
+                    "SyntaxError",
+                    error.message,
+                    &crate::stack_trace::SourceOrigin {
+                        line: line.saturating_add(error.line.saturating_sub(1)),
+                        ..origin
+                    },
+                ),
             },
         };
         self.prepared_modules.insert(key, prepared);
@@ -809,7 +816,14 @@ impl Interp {
                 let (body, source) = match crate::parser::parse_module_from(&text, Some(&origin)) {
                     Ok(parsed) => parsed,
                     Err(e) => {
-                        let error = self.make_error("SyntaxError", e.message);
+                        let error = self.make_error_at(
+                            "SyntaxError",
+                            e.message,
+                            &crate::stack_trace::SourceOrigin {
+                                line: e.line.saturating_sub(1),
+                                ..origin
+                            },
+                        );
                         // HTML #fetch-a-single-module-script stores a successful fetch
                         // even on parse failure. Another parent sees the same error
                         // object, independently of the graph-loading rollback.
