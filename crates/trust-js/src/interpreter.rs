@@ -8323,6 +8323,26 @@ impl Interp {
         if !self.initialize_global_receiver(&value) {
             return None;
         }
+        // Only the platform accessors installed before exposing the
+        // Window implement the original binding object's Web IDL steps
+        // (HTML #dom-document-2, #dom-window-location). A later author
+        // accessor or Proxy trap must never receive the private global.
+        for (_, property) in self.global.borrow().props.iter() {
+            if property.accessor() {
+                for accessor in [property.getter(), property.setter()].into_iter().flatten() {
+                    if let Some(function) = accessor.as_obj() {
+                        if matches!(&function.borrow().kind, ObjectKind::User(user) if user.func.host_snapshot)
+                        {
+                            crate::value::set_internal_slot(
+                                &function,
+                                "[[HostGlobalAccessor]]",
+                                Value::Bool(true),
+                            );
+                        }
+                    }
+                }
+            }
+        }
         // A private traced edge on the target holds the selector. A
         // switch writes through the forwarder's own generational barrier,
         // including its associated Realm for callback interfaces.
@@ -13123,6 +13143,32 @@ impl Interp {
         }
     }
 
+    /// HTML #the-windowproxy-exotic-object and ECMA-262 OrdinaryGet
+    /// and OrdinarySet. Substitute the public global `this` only at the
+    /// boundary with author code. Binding lookup, platform accessors
+    /// and data writes (including new implicit globals) still refer to
+    /// the original Window after a navigation retargets its proxy.
+    #[inline]
+    fn exposed_receiver(&self, receiver: Value, accessor: Option<Value>) -> Value {
+        #[cfg(feature = "embed")]
+        if receiver
+            .as_obj()
+            .is_some_and(|o| Gc::ptr_eq(&o, &self.global))
+        {
+            if accessor.and_then(|f| f.as_obj()).is_some_and(|f| {
+                f.borrow()
+                    .internal_slots()
+                    .contains("[[HostGlobalAccessor]]")
+            }) {
+                return receiver;
+            }
+            return self.global_receiver();
+        }
+        #[cfg(not(feature = "embed"))]
+        let _ = accessor;
+        receiver
+    }
+
     /// A Proxy's [[Get]] (ECMA-262 §10.5.8) of `key` with `receiver`: GetMethod(handler, "get");
     /// without a trap the target's [[Get]], else Call(trap, handler, «target, P, Receiver») and
     /// the invariant checks. `key_value` is P as an ECMAScript value when the caller already
@@ -13150,7 +13196,7 @@ impl Interp {
             PROXY_TRAP_GET,
             &trap,
             handler,
-            [target, key_value, receiver],
+            [target, key_value, self.exposed_receiver(receiver, None)],
         )?;
         self.proxy_get_invariant(&target, key, &res)?;
         Ok(res)
@@ -13313,7 +13359,7 @@ impl Interp {
                 PROXY_TRAP_GET,
                 &trap,
                 handler,
-                [target, key_value, *receiver],
+                [target, key_value, self.exposed_receiver(*receiver, None)],
             )?;
             self.proxy_get_invariant(&target, key, &res)?;
             return Ok(Some(res));
@@ -13508,7 +13554,11 @@ impl Interp {
                 return match getter {
                     Some(getter) => match self.try_binding_getter(&getter) {
                         Some(value) => Ok(value),
-                        None => self.call_callback(getter, *receiver, &[]),
+                        None => self.call_callback(
+                            getter,
+                            self.exposed_receiver(*receiver, Some(getter)),
+                            &[],
+                        ),
                     },
                     None => Ok(Value::Undefined),
                 };
@@ -13849,7 +13899,11 @@ impl Interp {
                             }
                             return match p.setter().cloned() {
                                 Some(setter) => {
-                                    self.call_callback(setter, receiver, &[value])?;
+                                    self.call_callback(
+                                        setter,
+                                        self.exposed_receiver(receiver, Some(setter)),
+                                        &[value],
+                                    )?;
                                     Ok(true)
                                 }
                                 None => {
@@ -13966,7 +14020,12 @@ impl Interp {
                     PROXY_TRAP_SET,
                     &trap,
                     handler,
-                    [target, key_value, value, receiver],
+                    [
+                        target,
+                        key_value,
+                        value,
+                        self.exposed_receiver(receiver, None),
+                    ],
                 )?;
                 // A successful `set` can't contradict a non-configurable property on the target.
                 let success = self.to_boolean(&ok);
@@ -14055,7 +14114,12 @@ impl Interp {
                         PROXY_TRAP_SET,
                         &trap,
                         handler,
-                        [target, key_value, value, receiver],
+                        [
+                            target,
+                            key_value,
+                            value,
+                            self.exposed_receiver(receiver, None),
+                        ],
                     )?;
                     let success = self.to_boolean(&ok);
                     if success {
@@ -14176,7 +14240,11 @@ impl Interp {
                     }
                     return match p.setter().cloned() {
                         Some(setter) => {
-                            self.call_callback(setter, receiver, &[value])?;
+                            self.call_callback(
+                                setter,
+                                self.exposed_receiver(receiver, Some(setter)),
+                                &[value],
+                            )?;
                             Ok(true)
                         }
                         None => {

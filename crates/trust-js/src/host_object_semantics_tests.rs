@@ -164,6 +164,13 @@ fn host_global_receiver_forwards_to_the_active_realm_and_preserves_receiver() {
                 };
                 let child = cx.create_embed_realm();
                 let receiver = cx.with_embed_realm(&child, |ctx| {
+                    let platform = crate::compile_host_snapshot(r#"
+                        Object.defineProperty(this, 'associated', {
+                            get() { return this.generation },
+                            set(v) { this.setting = v }
+                        });
+                    "#).unwrap();
+                    ctx.eval_snapshot_value_interruptible(&platform).unwrap().ok().unwrap();
                     let select = ctx.eval_value(r#"
                         (target => {
                             const foreign = Object.create(null);
@@ -203,6 +210,34 @@ fn host_global_receiver_forwards_to_the_active_realm_and_preserves_receiver() {
             function read(o) { return o.generation }
             check(child.eval("this")===child && child.Function("return this")()===child, "this");
             check(child.eval("globalThis===this && this[0]==='first' && !Reflect.set(this,1,0)"),"local");
+            const changeOld = child.eval(`
+                var perDocument = 1;
+                var setter;
+                Object.defineProperty(this,"expose",{
+                    get() { "use strict"; return this },
+                    set(input) { "use strict"; setter = this }
+                });
+                function bare(ok) {
+                    expose = 7;
+                    if(expose!==ok) throw Error("wrong getter");
+                    if(setter!==ok) throw Error("wrong setter");
+                    expose += 1;
+                    return setter===ok;
+                }
+                // Global data bindings still refer to this document,
+                // including a new (sloppy) implicit binding.
+                () => {
+                    newImplicit = 3;
+                    associated = 7;
+                    return [++perDocument, expose===this, typeof newImplicit, associated, setting]
+                }
+            `);
+            check(child.bare(child),"bare getter or setter");
+            check(Reflect.get(child,"expose",keep)===child,"explicit receiver");
+            const alternate={};
+            check(Reflect.set(child,"expose",0,alternate) && child.setter===alternate,"explicit setter");
+            check(child.eval("expose===this && expose===globalThis"),"eval");
+            for(let i=0;i<64;i++) check(child.bare(child),"repeated global resolution");
             Object.defineProperty(keep,"fixed",{value:1});
             check(!Reflect.getOwnPropertyDescriptor(keep,"fixed").configurable, "fixed");
             check(!Reflect.deleteProperty(keep,"fixed"), "delete");
@@ -238,6 +273,9 @@ fn host_global_receiver_forwards_to_the_active_realm_and_preserves_receiver() {
                 &mut engine,
                 r#"
             check(child===keep && child.eval("this")===keep && child.globalThis===keep, "retarget");
+            check(changeOld().join()==="2,true,number,1,7" && keep.perDocument===undefined,"old bindings");
+            check(!("newImplicit" in keep) && !("setting" in keep),"implicit binding");
+            check(keep.associated===2, "current global");
             check(!Object.hasOwn(keep,"fixed") && keep.fixed===undefined, "retired");
             for(let i=0;i<64;i++) check(read(keep)===2 && read(wrapper)===2,"replacement");
             "ok"
