@@ -509,3 +509,70 @@ fn host_copies_error_stack_frames_without_invoking_js() {
         });
     }
 }
+
+#[test]
+fn host_shared_buffer_records_preserve_growth_and_own_the_block() {
+    for tier in TIERS {
+        let mut sender = Engine::new();
+        sender.set_tier(tier);
+        sender.set_tier_threshold(0);
+        let (fixed, growing) = sender.scope(|cx| {
+            let fixed = cx
+                .eval_value("new SharedArrayBuffer(4)")
+                .unwrap()
+                .expect("fixed buffer");
+            let growing = cx
+                .eval_value(
+                    r#"
+                const source = new SharedArrayBuffer(2,{maxByteLength:12});
+                new Uint8Array(source)[1] = 7;
+                for (const key of ["growable","maxByteLength","byteLength"])
+                    Object.defineProperty(source,key,{get(){throw "hook"}});
+                Object.setPrototypeOf(source,null)
+            "#,
+                )
+                .unwrap()
+                .expect("growable buffer");
+            let proxy = cx
+                .eval_value("new Proxy(source,{})")
+                .unwrap()
+                .expect("proxy");
+            assert!(cx.shared_buffer(&proxy).is_none());
+            (
+                cx.shared_buffer(&fixed).unwrap(),
+                cx.shared_buffer(&growing).unwrap(),
+            )
+        });
+        assert_eq!(fixed.max_byte_length(), 4);
+        assert_eq!(growing.max_byte_length(), 12);
+        std::thread::spawn(move || {
+            let mut receiver = Engine::new();
+            receiver.scope(|cx| {
+                let root = cx.global_this();
+                for (key, data) in [("fixed", &fixed), ("a", &growing), ("b", &growing)] {
+                    let value = cx.make_shared_buffer(data);
+                    cx.member_set(&root, key, value).expect("fixture");
+                }
+            });
+            assert_eq!(
+                eval(
+                    &mut receiver,
+                    r#"
+                const view = new Uint8Array(a);
+                b.grow(8);
+                view[3]=11;
+                [fixed.growable,fixed.byteLength,a!==b,b instanceof SharedArrayBuffer,
+                 a.maxByteLength,view.length,view[1],new Uint8Array(b)[3]].join()
+            "#
+                ),
+                "false,4,true,true,12,8,7,11"
+            );
+        })
+        .join()
+        .unwrap();
+        assert_eq!(
+            eval(&mut sender, "new Uint8Array(source).join()"),
+            "0,7,0,11,0,0,0,0"
+        );
+    }
+}

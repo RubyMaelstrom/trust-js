@@ -334,7 +334,7 @@ fn ab_transfer_impl(i: &mut Interp, this: Value, a: &[Value], fixed: bool) -> Re
 /// SharedArrayBuffer; `None` for a fixed-length buffer (which lacks the slot) or another value.
 /// Read from the hidden internal properties, never through the author-visible `resizable` /
 /// `growable` / `maxByteLength` accessors, which a page can shadow or redefine.
-fn resizable_max_byte_length(this: &Value) -> Option<usize> {
+pub(crate) fn resizable_max_byte_length(this: &Value) -> Option<usize> {
     let object = this.as_obj()?;
     let o = object.borrow();
     if !matches!(

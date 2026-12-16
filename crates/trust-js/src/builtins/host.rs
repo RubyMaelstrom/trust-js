@@ -149,13 +149,18 @@ fn make_abstract_module_source(it: &mut Interp) -> Value {
     Value::Obj(ctor)
 }
 
-/// Reconstruct a SharedArrayBuffer object in this agent from an owning broadcast block.
-fn agent_make_shared(i: &mut Interp, block: crate::interpreter::SharedMem, len: usize) -> Value {
+/// Reconstruct a SharedArrayBuffer in this Realm from an owning shared block.
+pub(crate) fn wrap_shared_buffer(
+    i: &mut Interp,
+    block: crate::interpreter::SharedMem,
+    maximum: usize,
+    growable: bool,
+) -> Value {
     let obj = Object::new(i.extra_protos.get("SharedArrayBuffer").cloned());
     let id = block.id();
     i.install_array_buffer(&obj, BufferData::Shared(block));
-    set_internal(&obj, "#\u{0}abMaxByteLength", Value::Num(len as f64));
-    set_internal(&obj, "#\u{0}abResizable", Value::Bool(false));
+    set_internal(&obj, "#\u{0}abMaxByteLength", Value::Num(maximum as f64));
+    set_internal(&obj, "#\u{0}abResizable", Value::Bool(growable));
     set_internal(&obj, "#\u{0}sab_id", Value::Num(id as f64));
     Value::Obj(obj)
 }
@@ -251,7 +256,7 @@ pub(super) fn install_agent(it: &mut Interp, host: &Gc) {
             }
         };
         if let Some((block, len)) = received {
-            let sab = agent_make_shared(i, block, len);
+            let sab = wrap_shared_buffer(i, block, len, false);
             ab(i.call(cb, Value::Undefined, &[sab]))?;
         }
         Ok(Value::Undefined)

@@ -31,6 +31,8 @@ mod function_proto;
 mod globals;
 mod host;
 pub(crate) use host::install_shell_performance;
+#[cfg(feature = "embed")]
+pub(crate) use host::wrap_shared_buffer;
 mod json;
 pub(crate) use json::parse_json;
 mod math;
@@ -42,6 +44,8 @@ mod regexp;
 pub(crate) use regexp::RegexpProof;
 mod shadowrealm;
 mod typedarray;
+#[cfg(feature = "embed")]
+pub(crate) use typedarray::resizable_max_byte_length;
 pub(crate) use typedarray::{
     array_buffer_with_storage, immutable_uint8_array, typed_array_from_bytes,
 };

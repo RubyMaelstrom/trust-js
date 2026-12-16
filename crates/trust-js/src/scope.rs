@@ -95,6 +95,23 @@ pub enum ObjectBrand {
     Other,
 }
 
+/// An owning, thread-safe reference to a SharedArrayBuffer's Data Block
+/// and size slots. It retains no JavaScript values. The embedder decides
+/// which agents may share it (HTML #structuredserializeinternal).
+#[derive(Clone)]
+pub struct SharedBuffer {
+    block: crate::interpreter::SharedMem,
+    maximum: usize,
+    growable: bool,
+}
+
+impl SharedBuffer {
+    /// The largest number of bytes this block may retain.
+    pub fn max_byte_length(&self) -> usize {
+        self.maximum
+    }
+}
+
 /// An object of the scope `'s`: the address of its cell, with no access to the cell itself.
 /// Use it through the scope's [`Ctx`] (or [`Object::get`], [`Object::set`], [`Object::call`]);
 /// two `Object`s are equal when they are the same object.
@@ -1714,6 +1731,31 @@ impl<'s> Ctx<'s> {
             }
             _ => Brand::Other,
         })
+    }
+
+    /// Capture the shared block without consulting public properties or
+    /// invoking getters. Proxies and ordinary ArrayBuffers return None.
+    pub fn shared_buffer(&self, value: &Value<'s>) -> Option<SharedBuffer> {
+        let raw = value.as_internal();
+        let object = raw.as_obj()?;
+        let block = self.it_ref().shared_block(&object)?;
+        let max = crate::builtins::resizable_max_byte_length(raw);
+        Some(SharedBuffer {
+            maximum: max.unwrap_or_else(|| block.lock().unwrap().len()),
+            growable: max.is_some(),
+            block,
+        })
+    }
+
+    /// Allocate a fresh wrapper in the current Realm over the same
+    /// ECMA-262 Shared Data Block. Growth remains visible to every view.
+    pub fn make_shared_buffer(&mut self, buffer: &SharedBuffer) -> Value<'s> {
+        Value::from_internal(crate::builtins::wrap_shared_buffer(
+            self.it(),
+            buffer.block.clone(),
+            buffer.maximum,
+            buffer.growable,
+        ))
     }
 
     /// The frame lines of an Error, excluding the dynamically computed
