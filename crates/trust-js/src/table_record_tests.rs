@@ -281,7 +281,8 @@ fn table_writes() -> [TableWrite; 8] {
                     owner,
                     HostIndexedProperties {
                         length: 0,
-                        getter: Value::Obj(young),
+                        frozen: false,
+                        source: Value::Obj(young),
                         live: None,
                     },
                 );

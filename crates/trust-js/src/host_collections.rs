@@ -7,6 +7,58 @@ use crate::value::ValueView;
 use crate::value::{Gc, Value};
 
 impl Interp {
+    /// GetOwnProperty for a static Web IDL indexed view may reuse its
+    /// materialized values. Only the embedding can attest that the getter
+    /// always returns these identities and has no observable effects. Check
+    /// the engine facts here: no live query, no holes or accessors, and no
+    /// later writes or deletes. The same traced side-table edge now holds
+    /// the array. Its barrier also covers promotion after a minor collection.
+    #[cfg(feature = "embed")]
+    pub(crate) fn publish_frozen_host_indices(&mut self, target: &Value, values: &Value) -> bool {
+        use crate::value::{word_block::KIND_FROZEN, ObjectKind, PACK_EMPTY};
+        let (Some(object), Some(array)) = (target.as_obj(), values.as_obj()) else {
+            return false;
+        };
+        let key = Gc::as_ptr(&object) as usize;
+        let Some(properties) = self.host_indexed.get(&key) else {
+            return false;
+        };
+        if properties.live.is_some() || properties.frozen {
+            return false;
+        }
+        let body = array.borrow();
+        if !matches!(body.kind, ObjectKind::Array)
+            || !body.ic_plain()
+            || body.extensible()
+            || body.props.word_integrity() & KIND_FROZEN == 0
+            || !body.props.element_words().is_some_and(|words| {
+                words.len() == properties.length as usize && !words.contains(&PACK_EMPTY)
+            })
+        {
+            return false;
+        }
+        drop(body);
+        let properties = self
+            .host_indexed
+            .get_mut(&self.gc_heap, &key)
+            .expect("checked indexed view");
+        properties.source = *values;
+        properties.frozen = true;
+        true
+    }
+
+    #[inline]
+    pub(crate) fn frozen_host_indices(&self, object: &Gc) -> Option<(Gc, u32)> {
+        if self.host_indexed.is_empty() {
+            return None;
+        }
+        let view = self.host_indexed.get(&(Gc::as_ptr(object) as usize))?;
+        if !view.frozen {
+            return None;
+        }
+        Some((view.source.as_obj()?, view.length))
+    }
+
     pub(crate) fn host_named_supported(&self, object: &Gc, key: &str) -> bool {
         if object.borrow().ic_plain() || Self::is_sym_key(key) {
             return false;
@@ -224,6 +276,61 @@ mod tests {
             .unwrap_or_else(|_| panic!("live collection installs"));
         });
         engine
+    }
+
+    #[test]
+    fn frozen_indexed_view_preserves_lookup_order_and_ordinary_properties() {
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut engine = setup(tier);
+            engine.scope(|cx| {
+                let target=value(cx,"globalThis.fixedList={length:4}; fixedList");
+                let live=value(cx,"liveCollection");
+                let getter=value(cx,"globalThis.called=0; (index)=>{ called++; return [node,NaN,-0,undefined][index]; }");
+                cx.install_readonly_indexed_properties(&target,4,getter).unwrap_or_else(|_|panic!("install"));
+                let initial=value(cx,"globalThis.node={}; fixedList[0]===node && called===1");
+                assert!(cx.to_boolean(&initial));
+                for invalid in ["[1,2,3,4]","Object.seal([1,2,3,4])","Object.freeze([1,2,3])",
+                    "Object.freeze([1,,3,4])","Object.freeze([1,2,3,4,5])",
+                    "Object.freeze(Object.defineProperty([1,2,3,4],'2',{get(){throw 1}}))"] {
+                    let bad=value(cx,invalid);
+                    assert!(!cx.publish_frozen_indexed_values(&target,&bad),"{invalid}");
+                }
+                let bad=value(cx,"Object.freeze([1,2,3])");
+                assert!(!cx.publish_frozen_indexed_values(&live,&bad));
+                // Publish from an older object to fresh values.
+                cx.collect_garbage_for_host();
+                let values=value(cx,"Object.freeze([node,NaN,-0,undefined])");
+                assert!(cx.publish_frozen_indexed_values(&target,&values));
+                assert!(!cx.publish_frozen_indexed_values(&target,&values));
+            });
+            engine.scope(|cx| cx.collect_garbage_for_host());
+            let outcome = run(
+                &mut engine,
+                r#"
+                const a=Array.prototype, o=fixedList, log=[];
+                Object.defineProperty(o,'length',{configurable:true,get(){log.push('L');return 4}});
+                const d=Object.getOwnPropertyDescriptor(o,0);
+                const result=[o[0]===node,d.value===node,d.writable,d.enumerable,d.configurable,
+                  a.indexOf.call(o,node),a.includes.call(o,NaN),a.indexOf.call(o,NaN),
+                  a.lastIndexOf.call(o,0),a.indexOf.call(o,undefined,-1),
+                  a.indexOf.call(o,0,{valueOf(){log.push('F'); return 1}})];
+                Object.defineProperty(o,'length',{value:1,configurable:true});
+                result.push(a.indexOf.call(o,0));
+                // Longer lengths must check real inherited properties.
+                Object.setPrototypeOf(o,{get 4(){log.push('P');return 42}});
+                Object.defineProperty(o,'length',{value:5});
+                result.push(a.indexOf.call(o,42),a.lastIndexOf.call(o,42),a.includes.call(o,42));
+                let traps=0;
+                const proxy=new Proxy(o,{get(t,k,r){traps++;return Reflect.get(t,k,r)}});
+                result.push(a.indexOf.call(proxy,node),traps,called,log.join(''));
+                result.join('|')
+            "#,
+            );
+            assert_eq!(
+                outcome, "true|true|false|true|true|0|true|-1|2|3|2|-1|4|4|true|0|2|1|LLLLLLFPPP",
+                "{tier:?}"
+            );
+        }
     }
 
     #[test]

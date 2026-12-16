@@ -2013,7 +2013,7 @@ fn scan_realm(
             ),
     );
     for properties in interp.host_indexed.values() {
-        visitor.value(&properties.getter);
+        visitor.value(&properties.source);
         if let Some(live) = &properties.live {
             totals
                 .interpreter_side_tables
@@ -3671,7 +3671,8 @@ mod tests {
             identity,
             crate::interpreter::HostIndexedProperties {
                 length: 1,
-                getter: Value::lstr("host indexed getter payload"),
+                frozen: false,
+                source: Value::lstr("host indexed getter payload"),
                 live: None,
             },
         );

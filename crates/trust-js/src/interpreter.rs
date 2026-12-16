@@ -739,7 +739,10 @@ pub struct AgentChannels {
 #[derive(Clone)]
 pub(crate) struct HostIndexedProperties {
     pub(crate) length: u32,
-    pub(crate) getter: Value,
+    /// Initially a getter. A static view may substitute its complete
+    /// frozen dense Array once, without allocating a second side slot.
+    pub(crate) frozen: bool,
+    pub(crate) source: Value,
     pub(crate) live: Option<Rc<HostIndexedLive>>,
 }
 
@@ -8887,7 +8890,8 @@ impl Interp {
             ptr,
             HostIndexedProperties {
                 length,
-                getter,
+                frozen: false,
+                source: getter,
                 live: None,
             },
         );
@@ -9566,7 +9570,8 @@ impl Interp {
             ptr,
             HostIndexedProperties {
                 length: 0,
-                getter,
+                frozen: false,
+                source: getter,
                 live: Some(Rc::new(HostIndexedLive {
                     overriding: None,
                     state,
@@ -10557,6 +10562,13 @@ impl Interp {
                 // stay on the general path: speculative numeric UpdateElem callers would discard
                 // that result and read again, which must not add a shared-memory read event.
                 return (!info.kind.is_bigint()).then(|| self.ta_read(info, n as usize));
+            }
+            if let Some((values, length)) = self.frozen_host_indices(o) {
+                let index = n as u32;
+                if index >= length {
+                    return None;
+                }
+                return values.borrow().props.get_index(index).map(|p| p.value());
             }
             if !self.plain_non_typed_for_elems(o) {
                 return None;
@@ -12558,8 +12570,14 @@ impl Interp {
         if index >= self.host_indexed_len(object).unwrap_or(0) {
             return Ok(None);
         }
-        let getter = properties.getter;
-        self.call_callback(getter, Value::Obj(*object), &[Value::Num(index as f64)])
+        let source = properties.source;
+        if properties.frozen {
+            let array = source
+                .as_obj()
+                .expect("a frozen indexed view holds an Array");
+            return Ok(array.borrow().props.get_index(index).map(|p| p.value()));
+        }
+        self.call_callback(source, Value::Obj(*object), &[Value::Num(index as f64)])
             .map(Some)
     }
 

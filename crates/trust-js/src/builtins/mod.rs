@@ -7519,9 +7519,21 @@ fn search_packed_elements(
     descending: bool,
     equality: ElementEquality,
 ) -> Option<Option<usize>> {
+    // ECMA-262 §23.1.3: LengthOfArrayLike and fromIndex conversion
+    // have already run on the actual receiver. A frozen host backing
+    // proves HasProperty and Get only for supported indices. Length can
+    // be shadowed: if the search would reach even one inherited index,
+    // preserve the ordinary algorithm, including prototype getters.
     let body = object.borrow();
     if !matches!(body.kind, ObjectKind::Array) || !body.ic_plain() {
-        return None;
+        if body.ic_plain() {
+            return None;
+        }
+        let (backing, length) = i.frozen_host_indices(object)?;
+        if end > length as usize {
+            return None;
+        }
+        return search_packed_elements(i, &backing, wanted, from, end, descending, equality);
     }
     let packed = body.props.element_words()?;
     let wanted = ElementMatch::new(wanted, equality);

@@ -1197,6 +1197,21 @@ impl<'s> Ctx<'s> {
             .map_err(Value::from_internal)
     }
 
+    /// Publish a static indexed view's values after its lazy getter has
+    /// materialized the entire view. The embedding must ensure that future
+    /// reads would return exactly these values with no observable effects.
+    /// On success the engine retains the frozen dense Array in place of
+    /// the getter. A live view, a hole or any unsupported storage leaves
+    /// the getter in use and returns false.
+    pub fn publish_frozen_indexed_values(
+        &mut self,
+        target: &Value<'s>,
+        values: &Value<'s>,
+    ) -> bool {
+        self.it()
+            .publish_frozen_host_indices(target.as_internal(), values.as_internal())
+    }
+
     /// Install a live Web IDL collection: membership comes from native reads of `state`
     /// (`length`, and the names of `named`), values from the getters. The reads must run no
     /// JavaScript, allocate no JS object, collect or change observable state.

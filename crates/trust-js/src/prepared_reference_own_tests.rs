@@ -300,7 +300,8 @@ fn prepared_reference_own_exotic_host_and_exhausted_shapes_withdraw_hints() {
         pointer,
         crate::interpreter::HostIndexedProperties {
             length: 0,
-            getter: Value::Undefined,
+            frozen: false,
+            source: Value::Undefined,
             live: None,
         },
     );
