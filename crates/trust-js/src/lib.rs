@@ -571,6 +571,12 @@ fn parse_host_script_from(
     })
 }
 
+#[cfg(feature = "embed")]
+struct CompilationHooks {
+    get_code: embed::NativeFn,
+    check: embed::NativeFn,
+}
+
 /// Parse-only Source Text Module information for host graph algorithms: ECMA-262 ParseModule's
 /// \[\[RequestedModules\]\] and \[\[HasTLA\]\]. A Service Worker's "is async module" check, for one,
 /// inspects the whole graph before any author code runs.
@@ -981,6 +987,20 @@ impl Engine {
         loader: impl Fn(&str, &str, Option<&str>) -> Option<FetchedModule> + 'static,
     ) {
         self.interp.module_loader = Some(std::rc::Rc::new(loader));
+    }
+
+    /// HTML HostGetCodeForEval and HostEnsureCanCompileStrings. For
+    /// objects, get_code receives the original argument and returns either
+    /// its branded code string or undefined. The check receives the source,
+    /// whether this is a function constructor, and whether every input was
+    /// branded. Only true permits compilation. No JavaScript-visible hooks.
+    #[cfg(feature = "embed")]
+    pub fn set_string_compilation_hooks(
+        &mut self,
+        get_code: embed::NativeFn,
+        check: embed::NativeFn,
+    ) {
+        self.op_state().put(CompilationHooks { get_code, check });
     }
 
     /// Install the HTML HostGetImportMetaProperties hook before linking modules.
@@ -2105,6 +2125,52 @@ mod iterator_result_tests;
 mod module_host_context_tests {
     use super::*;
     use crate::bytecode::Tier;
+
+    #[test]
+    fn string_compilation_checks_brands_and_policy_before_parsing() {
+        use embed::Value as V;
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut engine = Engine::new();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(0);
+            engine.set_string_compilation_hooks(
+                |cx, _, args| cx.member_get(&args[0], "hostCode"),
+                |_, _, args| {
+                    Ok(V::Bool(
+                        matches!(args[2].kind(), embed::ValueKind::Bool(true))
+                            || args[0].as_text().unwrap() == "allow",
+                    ))
+                },
+            );
+            let code = r#"(() => {
+                let allow=23;
+                const raw = {toString(){throw new Error('coerced')}};
+                const branded = text => ({hostCode:text,toString:raw.toString});
+                let blocked=0;
+                function check(fn) {try {fn()} catch(e) { if (e instanceof EvalError) blocked++; else throw e; }}
+                check(()=>eval("!"));
+                check(()=>(0,eval)("!"));
+                check(()=>Function("x",branded("return x;")));
+                check(()=>new Function(branded("x"),"return x;"));
+                check(()=>Function());
+                return blocked===5 && eval(raw)===raw && eval("allow")===23 &&
+                    eval(branded("allow+2"))===25 && (0,eval)(branded("6*7"))===42 &&
+                    Function(branded("x"), branded("return x+2"))(7)===9;
+            })()"#;
+            let result = engine.eval(code, false).unwrap();
+            assert!(
+                matches!(result,Completion::Value(ref value) if value=="true"),
+                "{tier:?}"
+            );
+            engine.scope(|ctx| {
+                let f = ctx
+                    .compile_event_handler("https://e.invalid/", "event", "return event+1")
+                    .unwrap();
+                let r = ctx.invoke(f, V::Undefined, &[V::Num(4.)]).unwrap();
+                assert_eq!(r.as_num_opt(), Some(5.));
+            });
+        }
+    }
 
     #[test]
     fn module_import_uses_the_original_scripts_native_metadata() {

@@ -61,6 +61,8 @@ mod array_shift_tests;
 #[path = "../array_dense_edit_tests.rs"]
 mod array_dense_edit_tests;
 
+#[cfg(feature = "embed")]
+pub(crate) use function_proto::handler_function;
 pub(crate) use function_proto::nf_function_call;
 pub(crate) use globals::nf_is_nan;
 pub(crate) use math::nf_math_sqrt;

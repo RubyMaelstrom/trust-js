@@ -5708,14 +5708,82 @@ impl Interp {
 
     /// Direct eval: a non-string argument is returned unchanged; a string is parsed and executed.
     pub(crate) fn direct_eval(&mut self, arg: Option<&Value>, env: &Env) -> Result<Value, Abrupt> {
-        let Some(value) = arg else {
-            return Ok(Value::Undefined);
+        self.eval_argument(arg.copied().unwrap_or(Value::Undefined), env, true)
+    }
+
+    /// ECMA-262 PerformEval and HTML HostGetCodeForEval. An ordinary
+    /// object is returned unchanged, without calling ToString.
+    pub(crate) fn eval_argument(
+        &mut self,
+        value: Value,
+        env: &Env,
+        direct: bool,
+    ) -> Result<Value, Abrupt> {
+        let (code, trusted) = match value.view() {
+            ValueView::Str(text) => (text, false),
+            _ => match self.host_eval_text(value)? {
+                Some(text) => (text, true),
+                None => return Ok(value),
+            },
         };
-        let code = match value.view() {
-            ValueView::Str(s) => s,
-            _ => return Ok(*value),
-        };
-        self.perform_eval(&code.text(), env, true)
+        let text = code.text();
+        self.check_compilation(&text, false, trusted)?;
+        self.perform_eval(&text, env, direct)
+    }
+
+    pub(crate) fn host_eval_text(
+        &mut self,
+        value: Value,
+    ) -> Result<Option<crate::lstr::LStr>, Abrupt> {
+        #[cfg(feature = "embed")]
+        if value.as_obj().is_some() {
+            if let Some(get) = self
+                .host::<crate::CompilationHooks>()
+                .map(|hooks| hooks.get_code)
+            {
+                let result = self
+                    .with_host_callback(|i| {
+                        crate::scope::invoke_native(get, i, Value::Undefined, &[value])
+                    })
+                    .map_err(Abrupt::Throw)?;
+                if let ValueView::Str(text) = result.view() {
+                    return Ok(Some(text));
+                }
+            }
+        }
+        #[cfg(not(feature = "embed"))]
+        let _ = value;
+        Ok(None)
+    }
+
+    /// HTML HostEnsureCanCompileStrings. The unchanged source is checked
+    /// after argument coercion, before any syntax error can be observed.
+    pub(crate) fn check_compilation(
+        &mut self,
+        code: &str,
+        function: bool,
+        trusted: bool,
+    ) -> Result<(), Abrupt> {
+        #[cfg(feature = "embed")]
+        if let Some(check) = self
+            .host::<crate::CompilationHooks>()
+            .map(|hooks| hooks.check)
+        {
+            let args = [
+                Value::lstr(code),
+                Value::Bool(function),
+                Value::Bool(trusted),
+            ];
+            let ok = self.with_host_callback(|i| {
+                crate::scope::invoke_native(check, i, Value::Undefined, &args)
+            });
+            if !matches!(ok,Ok(value) if matches!(value.view(),ValueView::Bool(true))) {
+                return Err(self.throw("EvalError", "String compilation blocked by host policy"));
+            }
+        }
+        #[cfg(not(feature = "embed"))]
+        let _ = (code, function, trusted);
+        Ok(())
     }
 
     /// PerformEval: parse `code`, set up its variable + lexical environments, run

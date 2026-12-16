@@ -169,18 +169,8 @@ pub(super) fn install_globals(it: &mut Interp) {
     // Indirect eval: runs in the global scope. (A *direct* `eval(...)` call is intercepted in
     // `eval_call` and run in the caller's scope; both share this same function object.)
     let eval_fn = it.make_native("eval", 1, |i, _this, args| {
-        let code = {
-            let __value_match_original = arg(args, 0);
-            match (__value_match_original).view() {
-                ValueView::Str(s) => s,
-                _ => {
-                    let other = __value_match_original;
-                    return Ok(other);
-                }
-            }
-        };
         let env = i.global_env;
-        ab(i.perform_eval(&code.text(), &env, false))
+        ab(i.eval_argument(arg(args, 0), &env, false))
     });
     set_builtin(&it.global, "eval", Value::Obj(eval_fn));
     it.eval_fn = Some(eval_fn);

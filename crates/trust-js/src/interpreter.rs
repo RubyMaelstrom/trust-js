@@ -6875,11 +6875,11 @@ impl Interp {
     pub(crate) fn indirect_eval_in_realm(
         &mut self,
         realm_global: &Value,
-        src: &str,
+        arg: Value,
     ) -> Result<Value, Abrupt> {
         self.in_realm(realm_global, |interp| {
             let env = interp.global_env;
-            interp.perform_eval(src, &env, false)
+            interp.eval_argument(arg, &env, false)
         })
     }
 
@@ -15459,10 +15459,7 @@ impl Interp {
                 .map(|p| p.value());
             if let Some(realm_g) = realm_g.filter(|value| value.as_obj().is_some()) {
                 return match args.first() {
-                    Some(value) => match value.view() {
-                        ValueView::Str(s) => self.indirect_eval_in_realm(&realm_g, &s.text()),
-                        _ => Ok(*value),
-                    },
+                    Some(value) => self.indirect_eval_in_realm(&realm_g, *value),
                     None => Ok(Value::Undefined),
                 };
             }

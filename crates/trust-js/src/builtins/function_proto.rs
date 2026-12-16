@@ -271,17 +271,40 @@ pub(super) fn install_generator_function_ctors(it: &mut Interp) {
 /// Shared CreateDynamicFunction for the Function/Generator/Async/AsyncGenerator constructors:
 /// synthesize `<prefix> anonymous(<params>) { <body> }`, parse it, and build the function object.
 fn create_dynamic_function(i: &mut Interp, args: &[Value], prefix: &str) -> Result<Value, Value> {
-    let (params, body) = if args.is_empty() {
-        (String::new(), String::new())
-    } else {
-        // The parameters are stringified left to right BEFORE the body.
-        let mut ps = Vec::new();
-        for a in &args[..args.len() - 1] {
-            ps.push(ab(i.to_string(a))?.to_string());
-        }
-        let body = ab(i.to_string(args.last().unwrap()))?.to_string();
-        (ps.join(","), body)
-    };
+    // ECMA-262 CreateDynamicFunction. HostGetCodeForEval precedes
+    // ToString independently for each parameter and then the body.
+    let mut trusted = !args.is_empty();
+    let mut parts = Vec::with_capacity(args.len());
+    for &arg in args {
+        let text = match ab(i.host_eval_text(arg))? {
+            Some(text) => text,
+            None => {
+                trusted = false;
+                ab(i.to_string(&arg))?
+            }
+        };
+        parts.push(text.to_string());
+    }
+    let body = parts.pop().unwrap_or_default();
+    let params = parts.join(",");
+    let source = format!("{prefix} anonymous({params}\n) {{\n{body}\n}}");
+    ab(i.check_compilation(&source, true, trusted))?;
+    compile_function(i, prefix, &params, &source)
+}
+
+/// HTML event handlers already passed the host's inline-script policy.
+/// Compile their FunctionBody without consulting the public Function
+/// binding or inheriting the script which first reads the handler.
+#[cfg(feature = "embed")]
+pub(crate) fn handler_function(i: &mut Interp, params: &str, body: &str) -> Result<Value, Value> {
+    let source = format!("function anonymous({params}\n) {{\n{body}\n}}");
+    let origin = i.default_runtime_origin(None);
+    i.with_runtime_origin(Some(origin), |i| {
+        compile_function(i, "function", params, &source)
+    })
+}
+
+fn compile_function(i: &mut Interp, prefix: &str, params: &str, src: &str) -> Result<Value, Value> {
     // The parameter text must parse as FormalParameters ON ITS OWN — a "/*" or "//" in it must
     // not be able to swallow the synthesized ") {" (spec: ParseText(P, FormalParameters)).
     if !params.is_empty() {
@@ -289,9 +312,8 @@ fn create_dynamic_function(i: &mut Interp, args: &[Value], prefix: &str) -> Resu
         crate::parser::parse_script(&probe, false)
             .map_err(|e| i.make_error("SyntaxError", e.message))?;
     }
-    let src = format!("{prefix} anonymous({params}\n) {{\n{body}\n}}");
     let (program, source) = crate::parser::parse_script_from(
-        &src,
+        src,
         false,
         crate::stack_trace::SourceKind::Function,
         None,

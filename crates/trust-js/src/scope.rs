@@ -1814,6 +1814,48 @@ impl<'s> Ctx<'s> {
         Value::from_internal(self.interp.script_entry_global())
     }
 
+    /// Temporarily select the host-defined base of a classic script.
+    /// Restore the returned base after the nested ScriptEvaluation.
+    pub fn replace_import_base(&mut self, base: String) -> String {
+        std::mem::replace(&mut self.it().import_base, base)
+    }
+
+    /// The active script's public base and native fetch metadata, as used
+    /// by HTML timer initialization. No author property access is involved.
+    pub fn initiating_script(&self) -> Option<(String, Option<crate::modules::ScriptMetadata>)> {
+        let origin = self.it_ref().active_runtime_origin()?;
+        if !matches!(
+            origin.kind,
+            crate::agent_control::ReferrerKind::Script
+                | crate::agent_control::ReferrerKind::Module(_)
+        ) {
+            return None;
+        }
+        Some((
+            origin.referrer.as_ref()?.to_string(),
+            origin.metadata.clone(),
+        ))
+    }
+
+    /// Compile an HTML event-handler function after inline authorization.
+    /// This is a host-only entry, with the settings object's base and no
+    /// initiating script. It does not call the global Function constructor.
+    pub fn compile_event_handler(
+        &mut self,
+        base: &str,
+        parameters: &str,
+        body: &str,
+    ) -> Result<Value<'s>, Value<'s>> {
+        let previous = self.replace_import_base(base.to_string());
+        let result = crate::builtins::handler_function(
+            self.it(),
+            &crate::jstr::from_text(parameters),
+            &crate::jstr::from_text(body),
+        );
+        self.replace_import_base(previous);
+        thrown(result)
+    }
+
     /// Parse and evaluate one ECMAScript Script Record in the active Realm while a host operation
     /// is already running (HTML's "run a classic script"); the embedder owns the following
     /// microtask checkpoint.
