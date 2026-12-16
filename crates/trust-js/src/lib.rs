@@ -1699,7 +1699,7 @@ impl interpreter::Interp {
             .with_author_entry(|interp| {
                 interp.interrupt_poll_force()?;
                 interp.with_callback_script_caller(script_caller, |interp| {
-                    interp.call_callback(*func, this, args)
+                    interp.call_event_loop_callback(*func, this, args)
                 })
             })
             .map_err(|abrupt| match abrupt {

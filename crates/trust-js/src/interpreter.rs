@@ -8232,6 +8232,30 @@ impl Interp {
             .map_or_else(|| self.global_this(), |realm| Value::Obj(realm.global))
     }
 
+    // Web IDL #invoke-a-callback-function and ECMA-262 #sec-getfunctionrealm.
+    // Independently of the saved incumbent, the entry Realm belongs to
+    // the callable, including through immutable bound and proxy targets.
+    fn callback_entry_realm(&mut self, callee: Value) -> Result<usize, Abrupt> {
+        let key = if let ValueView::Obj(ref object) = callee.view() {
+            self.get_function_realm_global(object)?
+        } else {
+            None
+        };
+        Ok(key.unwrap_or(Gc::as_ptr(&self.global) as usize))
+    }
+
+    pub(crate) fn call_event_loop_callback(
+        &mut self,
+        callee: Value,
+        this: Value,
+        args: &[Value],
+    ) -> Result<Value, Abrupt> {
+        let entry = self.callback_entry_realm(callee)?;
+        self.with_entry_context(self.script_entry, Some(entry), |interp| {
+            interp.call_callback(callee, this, args)
+        })
+    }
+
     /// Enter an author callback through a host boundary, using GetFunctionRealm
     /// (including bound functions and proxies), then restore the prior entry on
     /// every completion. Ordinary `invoke` deliberately does not enter anew.
@@ -8241,13 +8265,7 @@ impl Interp {
         this: Value,
         args: &[Value],
     ) -> Result<Value, Value> {
-        let key = if let ValueView::Obj(ref object) = (callee).view() {
-            self.get_function_realm_global(object)
-                .map_err(abrupt_value)?
-        } else {
-            None
-        }
-        .unwrap_or(Gc::as_ptr(&self.global) as usize);
+        let key = self.callback_entry_realm(callee).map_err(abrupt_value)?;
         self.with_entry_context(self.script_entry, Some(key), |interp| {
             interp.invoke(callee, this, args)
         })
@@ -8372,13 +8390,7 @@ impl Interp {
         args: &[Value],
     ) -> Result<Value, Abrupt> {
         let entry = if self.capture_job_script_caller {
-            let key = if let ValueView::Obj(ref object) = callback.callback.view() {
-                self.get_function_realm_global(object)?
-            } else {
-                None
-            }
-            .unwrap_or(Gc::as_ptr(&self.global) as usize);
-            Some(key)
+            Some(self.callback_entry_realm(callback.callback)?)
         } else {
             self.host_entry_realm
         };

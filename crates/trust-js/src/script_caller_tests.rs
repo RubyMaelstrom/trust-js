@@ -4,6 +4,58 @@ use crate::scope::ValueKind;
 use crate::Engine;
 
 #[test]
+fn interruptible_callback_uses_its_entry_realm_even_with_another_incumbent() {
+    for tier in [
+        crate::bytecode::Tier::Interp,
+        crate::bytecode::Tier::Bytecode,
+        crate::bytecode::Tier::Jit,
+    ] {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(0);
+        engine.define_global("entry", 0, |ctx, _, _| Ok(ctx.script_entry_global()));
+        engine.scope(|cx| {
+            let root = cx.global_this();
+            let child = cx.create_embed_realm();
+            assert!(cx.member_set(&root, "child", child).is_ok());
+            assert!(cx.member_set(&child, "parent", root).is_ok());
+        });
+        assert!(matches!(
+            engine.eval(
+                r#"
+            child.eval("globalThis.check = () => parent.entry() === globalThis");
+            globalThis.bound = child.check.bind(null);
+            globalThis.proxy = new Proxy(bound, {});
+            globalThis.revoked = Proxy.revocable(bound, {});
+            globalThis.invalid = revoked.proxy; revoked.revoke();
+        "#,
+                false
+            ),
+            Ok(crate::Completion::Value(_))
+        ));
+        engine.scope(|cx| {
+            let root = cx.global_this();
+            for name in ["bound", "invalid", "proxy"] {
+                let callback = cx.member_get(&root, name).ok().unwrap();
+                let result = cx.call_callback_interruptible(&callback, root, &[], &root);
+                if name == "invalid" {
+                    assert!(matches!(result, Err(crate::embed::EvalError::Throw(_))));
+                } else {
+                    assert!(
+                        matches!(result, Ok(value) if matches!(value.kind(),ValueKind::Bool(true))),
+                        "{tier:?} {name}"
+                    );
+                }
+                assert_eq!(
+                    cx.script_entry_global().as_obj().unwrap().addr(),
+                    root.as_obj().unwrap().addr()
+                );
+            }
+        });
+    }
+}
+
+#[test]
 fn host_entry_survives_foreign_calls_and_eval_but_changes_for_callbacks() {
     for tier in [
         crate::bytecode::Tier::Interp,
