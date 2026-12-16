@@ -1112,6 +1112,14 @@ impl Engine {
         });
     }
 
+    /// Reject the callers of one failed static dependency resolution.
+    /// Only requests of the same load authority and realm share the error.
+    pub fn reject_dynamic_module_graph(&mut self, requests: &[u64]) {
+        self.interp.activate_gc_heap();
+        self.interp
+            .with_author_entry(|interp| interp.reject_dynamic_module_graph(requests));
+    }
+
     /// The base URL of the classic scripts evaluated from now on (HTML: a classic script's base
     /// URL): the referrer of `import()` in their code, including functions they create, which
     /// keep it after the base changes (ECMA-262 GetActiveScriptOrModule). It is also the referrer
@@ -2172,6 +2180,34 @@ mod module_host_context_tests {
             .unwrap();
         assert!(
             matches!(engine.eval("order.join('|')",false),Ok(Completion::Value(v)) if v=="start|sync|true|later")
+        );
+        assert!(engine.interp.gc_heap.agent.work.borrow().imports.is_empty());
+    }
+
+    #[test]
+    fn module_joined_fetch_resolution_error_is_local_to_the_graph_and_owner() {
+        use std::{cell::RefCell, rc::Rc};
+        let mut engine = Engine::new();
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let seen = requests.clone();
+        engine.set_async_dynamic_module_loader_with_context(move |id, _, _, _, _| {
+            seen.borrow_mut().push(id);
+            true
+        });
+        engine.eval("globalThis.errors=[]", false).unwrap();
+        for context in [3, 3, 4] {
+            engine.set_host_job_context(context);
+            engine
+                .eval("import('bad').catch(e=>errors.push(e))", false)
+                .unwrap();
+        }
+        let ids = requests.take();
+        assert_eq!(ids.len(), 3);
+        engine.reject_dynamic_module_graph(&ids);
+        engine.collect_garbage_at_idle();
+        engine.run_microtasks();
+        assert!(
+            matches!(engine.eval("errors.length===3 && errors[0] instanceof TypeError && errors[0]===errors[1] && errors[1]!==errors[2]",false),Ok(Completion::Value(v)) if v=="true")
         );
         assert!(engine.interp.gc_heap.agent.work.borrow().imports.is_empty());
     }

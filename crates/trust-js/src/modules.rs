@@ -2574,6 +2574,34 @@ impl Interp {
         request_id: u64,
         result: Option<std::borrow::Cow<'_, FetchedModule>>,
     ) -> bool {
+        self.with_pending_module_load(request_id, |target, pending| {
+            target.finish_routed_dynamic_import(pending, result);
+        })
+    }
+
+    /// A failure of the static request list belongs to that graph, unlike
+    /// an individual fetch failure or an unsuccessful Link operation.
+    pub(crate) fn reject_dynamic_module_graph(&mut self, requests: &[u64]) {
+        let mut failure = None;
+        for &id in requests {
+            self.with_pending_module_load(id, |target, pending| {
+                let owner = (pending.authority, target.realm_id);
+                if !matches!(&failure, Some((previous, _)) if *previous == owner) {
+                    let error = target
+                        .make_error("TypeError", "could not resolve a static module dependency");
+                    failure = Some((owner, crate::rooting::Rooted::new(error)));
+                }
+                let (_, error) = failure.as_ref().unwrap();
+                target.reject_promise(&pending.promise, **error);
+            });
+        }
+    }
+
+    fn with_pending_module_load(
+        &mut self,
+        request_id: u64,
+        finish: impl FnOnce(&mut Self, &PendingDynamicImport),
+    ) -> bool {
         let pending = self
             .gc_heap
             .agent
@@ -2591,7 +2619,7 @@ impl Interp {
         self.with_route(pending.route.target, |target| {
             target.with_author_entry(|target| {
                 target.in_source_record(pending.payload.origin.clone(), |target| {
-                    target.finish_routed_dynamic_import(&pending.payload, result)
+                    finish(target, &pending.payload)
                 });
             })
         });
