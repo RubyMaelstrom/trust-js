@@ -1181,6 +1181,8 @@ impl Interp {
             realm: None,
             host_context: self.host_job_context,
             kind: crate::agent_control::ReferrerKind::Closed,
+            #[cfg(feature = "embed")]
+            metadata: None,
             loaded: Default::default(),
         })
     }

@@ -48,6 +48,10 @@ pub(crate) struct ReferrerRecord {
     pub(crate) realm: Option<Gc>,
     pub(crate) host_context: u64,
     pub(crate) kind: ReferrerKind,
+    /// Opaque native part of [[HostDefined]]. Functions and jobs keep the
+    /// same origin even if another script has an identical URL.
+    #[cfg(feature = "embed")]
+    pub(crate) metadata: Option<crate::modules::ScriptMetadata>,
     /// Plain owner-local module keys add no mutable GC links to old uncarded closures.
     pub(crate) loaded: RefCell<crate::fasthash::FastMap<LoadedRequest, String>>,
 }
@@ -70,6 +74,8 @@ impl ReferrerRecord {
             realm,
             host_context: _,
             kind: _,
+            #[cfg(feature = "embed")]
+                metadata: _,
             loaded: _,
         } = self;
         owner.trace_gc(sink.as_dyn());
@@ -445,7 +451,22 @@ impl Interp {
         authority: LoadAuthority,
         kind: ReferrerKind,
     ) -> RuntimeOrigin {
+        #[cfg(feature = "embed")]
+        let metadata = match &kind {
+            ReferrerKind::Script | ReferrerKind::Module(_) => self
+                .host::<crate::modules::ScriptMetadataHook>()
+                .and_then(|hook| {
+                    let key = match &kind {
+                        ReferrerKind::Module(key) => Some(crate::modules::module_map_url(key)),
+                        _ => None,
+                    };
+                    self.with_host_query(|i| (hook.0)(&i.host_state, authority.context, key))
+                }),
+            ReferrerKind::Realm | ReferrerKind::Closed => None,
+        };
         Rc::new(ReferrerRecord {
+            #[cfg(feature = "embed")]
+            metadata,
             source,
             referrer,
             authority,

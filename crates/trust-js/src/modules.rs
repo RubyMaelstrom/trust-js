@@ -42,6 +42,35 @@ impl From<(String, String)> for FetchedModule {
 
 pub(crate) type ModuleLoader = dyn Fn(&str, &str, Option<&str>) -> Option<FetchedModule>;
 
+/// Native metadata captured when creating a Script or Module Record.
+/// Only thread-safe native data can be retained here. No JavaScript handles.
+#[cfg(feature = "embed")]
+pub type ScriptMetadata = std::sync::Arc<dyn std::any::Any + Send + Sync>;
+
+#[cfg(feature = "embed")]
+pub(crate) struct ScriptMetadataHook(
+    pub fn(&crate::host::OpState, u64, Option<&str>) -> Option<ScriptMetadata>,
+);
+
+/// The host-defined origin and request of one import() call.
+pub struct DynamicImport<'a> {
+    /// The identity to complete with Engine::finish_dynamic_fetched_module.
+    pub id: u64,
+    /// Host settings associated with the referencing Script or Module.
+    pub context: u64,
+    /// The requested module specifier.
+    pub specifier: &'a str,
+    /// The public base URL of the referring script.
+    pub referrer: &'a str,
+    /// The requested type attribute, if present.
+    pub module_type: Option<&'a str>,
+    /// The native metadata captured for that script, if present.
+    #[cfg(feature = "embed")]
+    pub metadata: Option<&'a ScriptMetadata>,
+}
+
+pub(crate) type DynamicModuleLoader = dyn Fn(&mut crate::host::OpState, DynamicImport<'_>) -> bool;
+
 /// A host's synchronous, resolution-only operation bound to one module script.
 /// It may retain native state such as a shared import map, never JavaScript values.
 #[cfg(feature = "embed")]
@@ -2429,13 +2458,18 @@ impl Interp {
                 );
                 id
             };
-            let accepted = self.with_host_callback(|_| {
+            let accepted = self.with_host_callback(|i| {
                 loader(
-                    request_id,
-                    authority.context,
-                    specifier,
-                    referrer,
-                    attr_type,
+                    i.op_state(),
+                    DynamicImport {
+                        id: request_id,
+                        context: authority.context,
+                        specifier,
+                        referrer,
+                        module_type: attr_type,
+                        #[cfg(feature = "embed")]
+                        metadata: origin.metadata.as_ref(),
+                    },
                 )
             });
             if accepted {

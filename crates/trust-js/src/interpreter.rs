@@ -5211,9 +5211,7 @@ pub struct Interp {
     /// Optional asynchronous host hook for dynamic `import()`. The hook accepts a stable request
     /// id and starts HostLoadImportedModule; the embedder later calls
     /// `Engine::finish_dynamic_module_load` with the fetched source or failure.
-    #[allow(clippy::type_complexity)]
-    pub(crate) dynamic_module_loader:
-        Option<Rc<dyn Fn(u64, u64, &str, &str, Option<&str>) -> bool>>,
+    pub(crate) dynamic_module_loader: Option<Rc<crate::modules::DynamicModuleLoader>>,
     /// Conditional intrinsic importValue bridges, owned by the requester promise. They are
     /// not Agent work roots until the child import actually queues a runnable reaction.
     pub(crate) routed_imports: gc_collect::SideSlotTable<crate::agent_control::RoutedImport>,

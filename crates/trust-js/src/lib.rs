@@ -1017,6 +1017,29 @@ impl Engine {
         &mut self,
         loader: impl Fn(u64, u64, &str, &str, Option<&str>) -> bool + 'static,
     ) {
+        self.interp.dynamic_module_loader = Some(std::rc::Rc::new(move |_, request| {
+            loader(
+                request.id,
+                request.context,
+                request.specifier,
+                request.referrer,
+                request.module_type,
+            )
+        }));
+    }
+
+    /// HTML HostLoadImportedModule also needs the referring script's own
+    /// fetch options. Capture native metadata once per Script or Module
+    /// Record (the module request key is None for classic scripts). Pass
+    /// it alongside the active host state when an import is initiated.
+    #[cfg(feature = "embed")]
+    pub fn set_dynamic_import_hooks(
+        &mut self,
+        capture: fn(&embed::OpState, u64, Option<&str>) -> Option<embed::ScriptMetadata>,
+        loader: impl Fn(&mut embed::OpState, embed::DynamicImport<'_>) -> bool + 'static,
+    ) {
+        self.op_state()
+            .put(crate::modules::ScriptMetadataHook(capture));
         self.interp.dynamic_module_loader = Some(std::rc::Rc::new(loader));
     }
 
@@ -1392,7 +1415,7 @@ pub mod embed {
         RetainedExternalMemory, RetainedMemory,
     };
     pub use crate::interpreter::ArrayBufferBytes;
-    pub use crate::modules::ImportMetaResolve;
+    pub use crate::modules::{DynamicImport, ImportMetaResolve, ScriptMetadata};
     pub use crate::scope::{
         BigInt, Ctx, EvalError, HostJobContextEnter, HostJobContextLeave, IndexedLength,
         IndexedNames, JsString, NamedMembership, NativeCaptureFn, NativeFn, Object, Symbol, Value,
@@ -2082,6 +2105,62 @@ mod iterator_result_tests;
 mod module_host_context_tests {
     use super::*;
     use crate::bytecode::Tier;
+
+    #[test]
+    fn module_import_uses_the_original_scripts_native_metadata() {
+        use std::sync::Arc;
+        #[derive(Default)]
+        struct State {
+            active: u32,
+            observed: Vec<(u32, String)>,
+        }
+        let mut engine = Engine::new();
+        engine.op_state().put(State::default());
+        engine.set_import_base("https://e.invalid/same");
+        engine.set_dynamic_import_hooks(
+            |state, _, key| {
+                let label = key.unwrap_or("classic").to_string();
+                Some(Arc::new((state.get::<State>()?.active, label)))
+            },
+            |state, request| {
+                let data = request
+                    .metadata
+                    .unwrap()
+                    .downcast_ref::<(u32, String)>()
+                    .unwrap()
+                    .clone();
+                state.get_mut::<State>().unwrap().observed.push(data);
+                false
+            },
+        );
+        for (name, n) in [("first", 1), ("second", 2)] {
+            engine.host_mut::<State>().unwrap().active = n;
+            engine
+                .eval(
+                    &format!("globalThis.{name} = () => import('test').catch(() => {{}})"),
+                    false,
+                )
+                .unwrap();
+        }
+        engine.host_mut::<State>().unwrap().active = 3;
+        engine
+            .eval_module(
+                "globalThis.third=()=>import('test').catch(()=>{})",
+                "request",
+                |_, _| None,
+            )
+            .unwrap();
+        engine.host_mut::<State>().unwrap().active = 4;
+        engine.eval("second(); first();third();", false).unwrap();
+        assert_eq!(
+            engine.host::<State>().unwrap().observed,
+            [
+                (2, "classic".into()),
+                (1, "classic".into()),
+                (3, "request".into())
+            ]
+        );
+    }
 
     #[test]
     fn module_cycle_propagates_a_synchronous_failure_before_later_siblings() {
