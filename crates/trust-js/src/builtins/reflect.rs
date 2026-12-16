@@ -283,6 +283,7 @@ fn reflect_set(
         // Missing/undefined trap: forward to the target's [[Set]] with the original receiver,
         // returning its actual success boolean. [[Set]] reports failure as `false` (never a strict
         // PutValue throw), so evaluate it in a non-strict context.
+        let ptarget = ab(i.proxy_forward_target(ptarget, handler, Some(key)))?;
         let saved = i.strict;
         i.strict = false;
         let r = i.set_member_recv(&ptarget, key, value, *receiver);

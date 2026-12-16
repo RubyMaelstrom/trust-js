@@ -3317,6 +3317,7 @@ impl Interp {
                 let Some(trap) =
                     self.proxy_get_trap(&handler, crate::interpreter::PROXY_TRAP_HAS, "has")?
                 else {
+                    let target = self.proxy_forward_target(target, handler, Some(key))?;
                     return self.proxy_forward(|me| me.js_has_property(&target, key));
                 };
                 // The trap receives the original property key — a symbol stays a symbol.
@@ -8087,6 +8088,7 @@ impl Interp {
         let Some(trap) = trap else {
             // ECMA-262 §10.5.10 step 7: target.[[Delete]](P), with the target's own internal
             // method (a Proxy, TypedArray, mapped arguments or host object has its own).
+            let target = self.proxy_forward_target(target, handler, Some(key))?;
             let deleted = self.delete_prop_with(target, key, false)?;
             return Ok(matches!((deleted).view(), ValueView::Bool(true)));
         };

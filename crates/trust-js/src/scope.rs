@@ -989,6 +989,42 @@ impl<'s> Ctx<'s> {
         self.it().initialize_global_receiver(receiver.as_internal())
     }
 
+    /// Initialize a Realm's public global receiver as a stable host
+    /// forwarder, such as HTML's WindowProxy. For a fresh identity pass
+    /// null or undefined as `previous`. For a navigation pass the previous
+    /// receiver. Only a host-created forwarder may be rebound, once per
+    /// new Realm. Failure leaves the earlier binding intact.
+    ///
+    /// `select` is a private trusted function. With the current target
+    /// global as `this` it receives the observing Realm's real global and
+    /// a flag for array-index keys or own-key enumeration. Return the
+    /// target or a view implementing the requested access. Non-indexed
+    /// operations in the target Realm go to its ordinary global directly.
+    /// The selector must not expose raw globals or execute author code.
+    pub fn bind_global_forwarder(
+        &mut self,
+        previous: Value<'s>,
+        select: Value<'s>,
+    ) -> Option<Value<'s>> {
+        self.it()
+            .bind_global_forwarder(previous.into_internal(), select.into_internal())
+            .map(Value::from_internal)
+    }
+
+    /// Create a stable, Realm-bound forwarder for a private, freshly
+    /// created ordinary object (e.g. HTML Location). Its trusted selector
+    /// follows the contract of [`Self::bind_global_forwarder`] and is
+    /// consulted even in the object's own Realm. No global binding changes.
+    pub fn bind_object_forwarder(
+        &mut self,
+        target: Value<'s>,
+        select: Value<'s>,
+    ) -> Option<Value<'s>> {
+        self.it()
+            .bind_object_forwarder(target.into_internal(), select.into_internal())
+            .map(Value::from_internal)
+    }
+
     /// A fresh `ArrayBuffer` initialized with `bytes`, with the realm's intrinsic
     /// %ArrayBuffer.prototype% (no author code runs). The bytes count toward the Agent's buffer
     /// pressure; past its trigger, a major collection becomes due at the next safepoint (this

@@ -8258,6 +8258,125 @@ impl Interp {
         true
     }
 
+    /// An embedder's forwarder is a non-callable exotic, never
+    /// an ECMAScript Proxy. Reuse the traced forwarding slots and the
+    /// Proxy slow paths. ProxyCreate requires an Object handler and
+    /// revocation uses null, so undefined is an unambiguous host tag.
+    /// There is no ordinary prototype edge back to a retired Realm.
+    #[cfg(feature = "embed")]
+    fn host_forwarder(&self, target: Value) -> Gc {
+        let object = Object::new(None);
+        {
+            let mut body = object.borrow_mut();
+            body.set_ic_plain(false);
+            body.kind = ObjectKind::new_proxy(target, Value::Undefined, self.global_this());
+        }
+        object
+    }
+
+    /// A view of an ordinary host object whose identity stays tied to
+    /// this Realm. It cannot be retargeted on a global replacement.
+    #[cfg(feature = "embed")]
+    pub(crate) fn bind_object_forwarder(&self, target: Value, select: Value) -> Option<Value> {
+        let object = target.as_obj()?;
+        if !select.is_callable()
+            || !object.borrow().kind.is_ordinary()
+            || self.realms.contains_key(&(Gc::as_ptr(&object) as usize))
+            || !self
+                .get_internal_slot(&target, "[[HostGlobalView]]")
+                .ok()?
+                .is_undefined()
+        {
+            return None;
+        }
+        crate::value::set_internal_slot(&object, "[[HostGlobalView]]", select);
+        Some(Value::Obj(self.host_forwarder(target)))
+    }
+
+    #[cfg(feature = "embed")]
+    pub(crate) fn bind_global_forwarder(
+        &mut self,
+        previous: Value,
+        select: Value,
+    ) -> Option<Value> {
+        if !select.is_callable() {
+            return None;
+        }
+        let global = self.global_this();
+        let receiver = if let Some(object) = previous.as_obj() {
+            {
+                let body = object.borrow();
+                let proxy = body.kind.proxy()?;
+                if !proxy.handler.is_undefined()
+                    || !Gc::ptr_eq(&proxy.target.as_obj()?, &proxy.creation_global.as_obj()?)
+                {
+                    return None;
+                }
+            }
+            object
+        } else if matches!(previous.view(), ValueView::Null | ValueView::Undefined) {
+            self.host_forwarder(global)
+        } else {
+            return None;
+        };
+        let value = Value::Obj(receiver);
+        if !self.initialize_global_receiver(&value) {
+            return None;
+        }
+        // A private traced edge on the target holds the selector. A
+        // switch writes through the forwarder's own generational barrier,
+        // including its associated Realm for callback interfaces.
+        crate::value::set_internal_slot(&self.global, "[[HostGlobalView]]", select);
+        let mut body = receiver.borrow_mut();
+        let ObjectKind::Proxy(slots) = &mut body.kind else {
+            unreachable!()
+        };
+        slots.target = global;
+        slots.creation_global = global;
+        Some(value)
+    }
+
+    /// Destination for an untrapped essential internal method. An
+    /// ordinary Proxy keeps the exact target selected by §10.5, even if
+    /// a getter revoked it in the meantime. For a host global, named
+    /// local reads and writes require no callback. None is OwnPropertyKeys,
+    /// which also sees the indexed view. Methods without a property key
+    /// use Some("").
+    #[inline]
+    pub(crate) fn proxy_forward_target(
+        &mut self,
+        target: Value,
+        handler: Value,
+        key: Option<&str>,
+    ) -> Result<Value, Abrupt> {
+        #[cfg(feature = "embed")]
+        if handler.is_undefined() {
+            let indexed = key.is_none_or(|name| crate::value::canonical_index(name).is_some());
+            if !indexed
+                && target
+                    .as_obj()
+                    .is_some_and(|object| Gc::ptr_eq(&object, &self.global))
+            {
+                return Ok(target);
+            }
+            // The host returns the actual global, its indexed view, or
+            // an observer-specific object implementing restricted access.
+            // Never use an author-visible property or the mutable globalThis
+            // binding to obtain either the selector or the caller.
+            let select = self.get_internal_slot(&target, "[[HostGlobalView]]")?;
+            let view = self.call(select, target, &[self.global_this(), Value::Bool(indexed)])?;
+            if view.as_obj().is_none_or(|object| {
+                proxy_parts(&object).is_some_and(|(_, handler)| handler.is_undefined())
+            }) {
+                return Err(self.throw("TypeError", "Invalid host global view"));
+            }
+            return Ok(view);
+        }
+        #[cfg(not(feature = "embed"))]
+        let _ = (handler, key);
+        Ok(target)
+    }
+
     /// The actual global object as a value — for embedders that must expose it
     /// (N-API's `napi_get_global`).
     pub fn global_this(&self) -> Value {
@@ -13019,6 +13138,7 @@ impl Interp {
         receiver: Value,
     ) -> Result<Value, Abrupt> {
         let Some(trap) = self.proxy_get_trap(&handler, PROXY_TRAP_GET, "get")? else {
+            let target = self.proxy_forward_target(target, handler, Some(key))?;
             // Forward to the target's [[Get]], preserving the original Receiver.
             return self.proxy_forward(|me| me.get_member_recv(&target, key, receiver));
         };
@@ -13056,6 +13176,11 @@ impl Interp {
         };
         if matches!(handler.view(), ValueView::Null) {
             return Err(self.throw("TypeError", "cannot perform 'get' on a revoked proxy"));
+        }
+        #[cfg(feature = "embed")]
+        if handler.is_undefined() {
+            let target = self.proxy_forward_target(target, handler, Some(name))?;
+            return self.proxy_forward(|me| me.get_member_recv(&target, name, receiver));
         }
         // SAFETY: the slot's `get` cache (its property cache's first way, which begins its
         // `TrapGet`) is boxed for the chunk's life.
@@ -13178,6 +13303,7 @@ impl Interp {
                 return Err(self.throw("TypeError", "cannot perform 'get' on a revoked proxy"));
             }
             let Some(trap) = self.proxy_get_trap(&handler, PROXY_TRAP_GET, "get")? else {
+                let target = self.proxy_forward_target(target, handler, Some(key))?;
                 return self
                     .proxy_forward(|me| me.get_member_recv(&target, key, *receiver))
                     .map(Some);
@@ -13830,6 +13956,7 @@ impl Interp {
                     );
                 }
                 let Some(trap) = self.proxy_get_trap(&handler, PROXY_TRAP_SET, "set")? else {
+                    let target = self.proxy_forward_target(target, handler, Some(key))?;
                     // Forward to the target's [[Set]], preserving the original Receiver.
                     return self
                         .proxy_forward(|me| me.set_member_recv(&target, key, value, receiver));
@@ -13919,6 +14046,7 @@ impl Interp {
                         );
                     }
                     let Some(trap) = self.proxy_get_trap(&handler, PROXY_TRAP_SET, "set")? else {
+                        let target = self.proxy_forward_target(target, handler, Some(key))?;
                         return self
                             .proxy_forward(|me| me.set_member_recv(&target, key, value, receiver));
                     };
@@ -15216,6 +15344,11 @@ impl Interp {
         kind: usize,
         name: &'static str,
     ) -> Result<Option<Value>, Abrupt> {
+        #[cfg(feature = "embed")]
+        if handler.is_undefined() {
+            // Host global forwarder, handled by proxy_forward_target.
+            return Ok(None);
+        }
         let caches = self.proxy_trap_caches();
         {
             let key = PROXY_TRAP_NAMES[kind];

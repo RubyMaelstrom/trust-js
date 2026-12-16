@@ -144,3 +144,158 @@ fn host_global_receiver_is_distinct_stable_and_realm_local() {
         );
     }
 }
+
+#[test]
+fn host_global_receiver_forwards_to_the_active_realm_and_preserves_receiver() {
+    for tier in TIERS {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(0);
+        // Model the active Window's ordinary view, a view for indexed
+        // access and an observer-specific projection. Keep the selector
+        // and raw globals out of the public property set.
+        let navigate = |engine: &mut Engine, generation: i32| {
+            engine.scope(|cx| {
+                let root = cx.global_this();
+                let old = if generation == 1 {
+                    Value::Null
+                } else {
+                    cx.member_get(&root, "child").ok().unwrap()
+                };
+                let child = cx.create_embed_realm();
+                let receiver = cx.with_embed_realm(&child, |ctx| {
+                    let select = ctx.eval_value(r#"
+                        (target => {
+                            const foreign = Object.create(null);
+                            foreign.only = "limited";
+                            const indexed = new Proxy(target, {
+                                get(o,k,r) { return k==="0" ? "first" : Reflect.get(o,k,r); },
+                                set() { return false; },
+                                deleteProperty() { return false; },
+                                has(o,k) { return k==="0" || Reflect.has(o,k); },
+                                defineProperty() { return false; },
+                                getOwnPropertyDescriptor(o,k) {
+                                    return k==="0" ? {value:"first",enumerable:true,configurable:true} : Reflect.getOwnPropertyDescriptor(o,k);
+                                },
+                                ownKeys(o) { return ["0", ...Reflect.ownKeys(o)]; }
+                            });
+                            return (observer, indices) => observer.limited ? foreign : indices ? indexed : target;
+                        })(this)
+                    "#).unwrap().ok().unwrap();
+                    assert!(ctx.bind_global_forwarder(child,select).is_none());
+                    assert!(ctx.bind_global_forwarder(old,Value::Null).is_none());
+                    let receiver = ctx.bind_global_forwarder(old, select).unwrap();
+                    assert!(ctx.bind_global_forwarder(old,select).is_none());
+                    assert!(ctx.set_host_object_invariants(&child,true,true));
+                    assert!(ctx.member_set(&child, "generation",Value::Num(generation as f64)).is_ok());
+                    receiver
+                }).ok().unwrap();
+                assert!(cx.member_set(&root, "child", receiver).is_ok());
+            });
+        };
+        navigate(&mut engine, 1);
+        assert_eq!(
+            eval(
+                &mut engine,
+                r#"
+            const check=(ok,label)=>{if (!ok) throw Error(label)};
+            const keep=child, wrapper=new Proxy(child, {});
+            function read(o) { return o.generation }
+            check(child.eval("this")===child && child.Function("return this")()===child, "this");
+            check(child.eval("globalThis===this && this[0]==='first' && !Reflect.set(this,1,0)"),"local");
+            Object.defineProperty(keep,"fixed",{value:1});
+            check(!Reflect.getOwnPropertyDescriptor(keep,"fixed").configurable, "fixed");
+            check(!Reflect.deleteProperty(keep,"fixed"), "delete");
+            check(keep[0]==="first" && "0" in keep && keep[1]===undefined && !(1 in keep), "index");
+            check(!Reflect.set(keep, 0, 2) && !Reflect.defineProperty(keep,1,{value:3}) && !Reflect.deleteProperty(keep,0),"index write");
+            check(Object.keys(keep)[0]==="0" && Object.hasOwn(keep,"0"), "keys");
+            Object.defineProperty(keep,"receiver",{get(){return this},set(v){this.saved=v},configurable:true});
+            const other={};
+            check(keep.receiver===keep && wrapper.receiver===wrapper && Reflect.get(keep,"receiver",other)===other,"receiver");
+            check(Reflect.set(keep,"receiver",16,other) && other.saved===16 && !("saved" in keep),"setter");
+            check(Reflect.set(keep,"value",17) && keep.value===17 && delete keep.value,"data");
+            check(Reflect.isExtensible(keep) && !Reflect.preventExtensions(keep),"extensible");
+            check(Reflect.setPrototypeOf(keep,Reflect.getPrototypeOf(keep)) && !Reflect.setPrototypeOf(keep,null),"prototype");
+            globalThis.limited=true;
+            check(keep.only==="limited" && !("fixed" in keep) && Reflect.ownKeys(keep).join()==="only", "projection");
+            check(Reflect.getPrototypeOf(keep)===null && Object.getOwnPropertyDescriptor(keep,"generation")===undefined,"foreign");
+            check(Reflect.defineProperty(keep,"temp",{value:2,configurable:true}) && keep.temp===2 && delete keep.temp,"forward");
+            check(Reflect.preventExtensions(keep) && !Reflect.isExtensible(keep), "foreign extensibility");
+            globalThis.limited=false;
+            let error;
+            try { new Proxy(keep,{get:()=>2}).fixed } catch(e) { error=e.name }
+            check(error==="TypeError","author invariants");
+            for(let i=0;i<64;i++) check(read(keep)===1,"initial");
+            "ok"
+        "#
+            ),
+            "ok",
+            "{tier:?}"
+        );
+        navigate(&mut engine, 2);
+        assert_eq!(
+            eval(
+                &mut engine,
+                r#"
+            check(child===keep && child.eval("this")===keep && child.globalThis===keep, "retarget");
+            check(!Object.hasOwn(keep,"fixed") && keep.fixed===undefined, "retired");
+            for(let i=0;i<64;i++) check(read(keep)===2 && read(wrapper)===2,"replacement");
+            "ok"
+        "#
+            ),
+            "ok",
+            "{tier:?}"
+        );
+    }
+}
+
+#[test]
+fn host_global_receiver_never_retargets_a_realm_bound_object() {
+    for tier in TIERS {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(0);
+        engine.scope(|cx| {
+            let root = cx.global_this();
+            let target = cx.new_object_with_proto(&Value::Null);
+            let select = cx
+                .eval_value(
+                    r#"
+                (function(){
+                    const other=Object.create(null);
+                    other.restricted=true;
+                    return function(observer){return observer.limited ? other : this};
+                })()
+            "#,
+                )
+                .unwrap()
+                .ok()
+                .unwrap();
+            assert!(cx.bind_object_forwarder(root, select).is_none());
+            assert!(cx.bind_object_forwarder(target, Value::Undefined).is_none());
+            let location = cx.bind_object_forwarder(target, select).unwrap();
+            assert!(cx.bind_object_forwarder(target, select).is_none());
+            assert!(cx.bind_object_forwarder(location, select).is_none());
+            assert!(cx.bind_global_forwarder(location, select).is_none());
+            assert!(cx.member_set(&root, "location", location).is_ok());
+            let child = cx.create_embed_realm();
+            assert!(cx.member_set(&root, "child", child).is_ok());
+            assert!(cx.member_set(&child, "cached", location).is_ok());
+        });
+        assert_eq!(
+            eval(
+                &mut engine,
+                r#"
+            Object.defineProperty(location,"fixed",{value:1});
+            const before = child.eval("cached.fixed");
+            child.limited = true;
+            const hidden = child.eval("cached.fixed===undefined && cached.restricted && !('fixed' in cached) && Object.keys(cached).join()==='restricted'");
+            child.limited = false;
+            [this===globalThis, before, hidden, child.cached===location, child.eval("cached.fixed")].join()
+        "#
+            ),
+            "true,1,true,true,1",
+            "{tier:?}"
+        );
+    }
+}

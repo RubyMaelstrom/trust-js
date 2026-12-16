@@ -473,7 +473,8 @@ pub(crate) fn proxy_own_keys(
     let Some(trap) =
         ab(i.proxy_get_trap(handler, crate::interpreter::PROXY_TRAP_OWN_KEYS, "ownKeys"))?
     else {
-        return object_own_property_keys(i, target_object);
+        let view = ab(i.proxy_forward_target(*target, *handler, None))?;
+        return object_own_property_keys(i, &view.as_obj().unwrap());
     };
     let res = ab(i.proxy_call_trap(
         crate::interpreter::PROXY_TRAP_OWN_KEYS,
@@ -555,6 +556,7 @@ pub(crate) fn js_is_extensible(i: &mut Interp, obj: &Value) -> Result<bool, Valu
             "isExtensible",
         ))?
         else {
+            let target = ab(i.proxy_forward_target(target, handler, Some("")))?;
             return js_is_extensible(i, &target);
         };
         let res = ab(i.proxy_call_trap(
@@ -588,6 +590,7 @@ fn js_set_prototype_of(i: &mut Interp, obj: &Value, proto: &Value) -> Result<boo
             "setPrototypeOf",
         ))?
         else {
+            let target = ab(i.proxy_forward_target(target, handler, Some("")))?;
             return js_set_prototype_of(i, &target, proto);
         };
         let res = ab(i.proxy_call_trap(
@@ -694,6 +697,7 @@ fn js_prevent_extensions(i: &mut Interp, obj: &Value) -> Result<bool, Value> {
             "preventExtensions",
         ))?
         else {
+            let target = ab(i.proxy_forward_target(target, handler, Some("")))?;
             return js_prevent_extensions(i, &target);
         };
         let res = ab(i.proxy_call_trap(
@@ -760,7 +764,8 @@ fn proxy_get_prototype(i: &mut Interp, target: &Value, handler: &Value) -> Resul
     ))?
     else {
         // Forward to the target's [[GetPrototypeOf]] (recursing for a proxy target).
-        return js_get_prototype_of(i, target);
+        let target = ab(i.proxy_forward_target(*target, *handler, Some("")))?;
+        return js_get_prototype_of(i, &target);
     };
     let res = ab(i.proxy_call_trap(
         crate::interpreter::PROXY_TRAP_GET_PROTOTYPE_OF,
@@ -1018,7 +1023,8 @@ pub(crate) fn proxy_get_own_property(
         "getOwnPropertyDescriptor",
     ))?
     else {
-        return target_own_property(i, target, key);
+        let target = ab(i.proxy_forward_target(*target, *handler, Some(key)))?;
+        return target_own_property(i, &target, key);
     };
     let key_val = i.key_value(key);
     let result = ab(i.proxy_call_trap(
@@ -1217,6 +1223,7 @@ fn proxy_define_property_record(
         "defineProperty",
     )?
     else {
+        let target = &i.proxy_forward_target(*target, *handler, Some(key))?;
         if let Some((t2, h2)) = proxy_pair(target) {
             return proxy_define_property_record(i, &t2, &h2, key, pd);
         }
