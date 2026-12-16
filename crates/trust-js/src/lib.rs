@@ -2084,6 +2084,68 @@ mod module_host_context_tests {
     use crate::bytecode::Tier;
 
     #[test]
+    fn module_cycle_propagates_a_synchronous_failure_before_later_siblings() {
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut engine = Engine::new();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(0);
+            engine.set_module_loader(|spec, _| {
+                let source = match spec {
+                    "a" => "import 'b'; import 'late'; log.push('a');",
+                    "b" => "import 'a'; import 'bad'; log.push('b')",
+                    "bad" => "log.push('bad'); throw marker;",
+                    "late" => "log.push('late');",
+                    _ => return None,
+                };
+                Some((spec.into(), source.into()))
+            });
+            engine.eval(r#"
+                globalThis.log = []; globalThis.marker = {};
+                import('a').catch(e => {log.push(e===marker);return import('b')}).catch(e => log.push(e===marker))
+            "#,false).unwrap();
+            let Completion::Value(outcome) = engine.eval("log.join('|')", false).unwrap() else {
+                panic!("reading the module log threw")
+            };
+            assert_eq!(outcome, "bad|true|true", "{tier:?}");
+            engine
+                .eval("import('late').then(() => log.push('loaded'))", false)
+                .unwrap();
+            assert!(
+                matches!(engine.eval("log.join('|')",false),Ok(Completion::Value(s)) if s=="bad|true|true|late|loaded")
+            );
+        }
+    }
+
+    #[test]
+    fn module_cycle_uninitialized_binding_rejects_the_cycle_root() {
+        let mut engine = Engine::new();
+        engine.set_module_loader(|spec, _| {
+            let source = match spec {
+                "root" => "import {x} from 'early';log.push('late');export let y=x;",
+                "early" => "import {y} from 'root';log.push('early');export var x=y;",
+                _ => return None,
+            };
+            Some((spec.into(), source.into()))
+        });
+        engine
+            .eval(
+                r#"
+            globalThis.log=[];
+            import('root').then(()=>log.push('success'), err => {
+                log.push(err instanceof ReferenceError);
+                return import('early').catch(again => log.push(err===again));
+            });
+        "#,
+                false,
+            )
+            .unwrap();
+        let Completion::Value(outcome) = engine.eval("log.join('|')", false).unwrap() else {
+            panic!("reading the module log threw")
+        };
+        assert_eq!(outcome, "early|true|true");
+    }
+
+    #[test]
     fn scoped_module_script_preserves_parse_errors_and_evaluation_promises() {
         let mut engine = Engine::new();
         engine.set_host_job_context(17);

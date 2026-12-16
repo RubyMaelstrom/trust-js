@@ -506,19 +506,8 @@ impl Interp {
         // evaluates through the async machinery (awaits interleave with the job queue, an async
         // module doesn't block siblings, ancestors run in [[AsyncEvaluationOrder]]); a fully
         // synchronous graph runs directly.
-        // Pre-create every graph member's evaluation promise, so a dynamic import of a
-        // not-yet-executed batch member waits for the batch instead of executing it early.
-        let mut graph = Vec::new();
-        self.collect_eager_graph(&key, &mut graph);
-        for m in &graph {
-            if !self.module_recs[m].evaluated && self.module_recs[m].top_promise.is_none() {
-                let p = self.new_evaluation_promise();
-                self.module_recs.get_mut(m).unwrap().top_promise = Some(p);
-            }
-        }
+        self.start_evaluation_batch(&key);
         let top = self.module_recs[&key].top_promise.unwrap();
-        let mut stack = Vec::new();
-        self.inner_module_evaluation_async(&key, &mut stack, &mut 0);
         if let ValueView::Obj(o) = &(top).view() {
             if let Some(ps) = self.promises.get(&(crate::value::Gc::as_ptr(o) as usize)) {
                 if ps.status == 2 {
@@ -528,6 +517,45 @@ impl Interp {
             }
         }
         Ok(self.module_recs[&key].ns)
+    }
+
+    fn start_evaluation_batch(&mut self, key: &str) {
+        // Pre-create every graph member's evaluation promise, so a dynamic import of a
+        // not-yet-executed batch member waits for the batch instead of executing it early.
+        let mut graph = Vec::new();
+        self.collect_eager_graph(key, &mut graph);
+        for m in &graph {
+            if !self.module_recs[m].evaluated && self.module_recs[m].top_promise.is_none() {
+                let p = self.new_evaluation_promise();
+                self.module_recs.get_mut(m).unwrap().top_promise = Some(p);
+            }
+        }
+        self.inner_module_evaluation_async(key, &mut Vec::new(), &mut 0);
+        if self.module_recs[key].eval_error.is_none() {
+            return;
+        }
+        // An abrupt completion can leave later siblings unvisited. Their
+        // speculative promises must not make subsequent import() wait for
+        // an evaluation that never started. If there is already a waiter
+        // from an independent import(), honor that request after the DFS.
+        for member in graph {
+            let rec = &self.module_recs[&member];
+            if rec.started || rec.evaluated {
+                continue;
+            }
+            let Some(ValueView::Obj(object)) = rec.top_promise.map(|value| value.view()) else {
+                continue;
+            };
+            let requested = self
+                .promises
+                .get(&(crate::value::Gc::as_ptr(&object) as usize))
+                .is_some_and(|promise| !promise.reactions.is_empty());
+            if requested {
+                self.inner_module_evaluation_async(&member, &mut Vec::new(), &mut 0);
+            } else {
+                self.module_recs.get_mut(&member).unwrap().top_promise = None;
+            }
+        }
     }
 
     /// Every module in `key`'s dependency graph (including itself), depth-first.
@@ -1731,6 +1759,15 @@ impl Interp {
             }
             self.inner_module_evaluation_async(dep, stack, index);
             if self.module_recs[dep.as_str()].on_stack {
+                // ECMA-262 InnerModuleEvaluation propagates an abrupt
+                // completion before testing the child's DFS status. An
+                // exception from a member of this still-open cycle must
+                // skip remaining dependencies and the caller's own body.
+                if let Some(error) = self.module_recs[dep.as_str()].eval_error {
+                    self.finish_scc(key, stack);
+                    self.async_module_rejected(key, error);
+                    return;
+                }
                 // Still on the DFS stack: same strongly-connected component. An in-cycle
                 // dependency that already parked at a top-level await still counts as pending.
                 let danc = self.module_recs[dep.as_str()].dfs_anc;
@@ -2037,15 +2074,7 @@ impl Interp {
         if body_has_tla(&rec.body) {
             // The async module (and its own graph) evaluates through the batch machinery — the
             // deferring parent does NOT wait on it.
-            let mut graph = Vec::new();
-            self.collect_eager_graph(key, &mut graph);
-            for m in &graph {
-                if !self.module_recs[m].evaluated && self.module_recs[m].top_promise.is_none() {
-                    let p = self.new_evaluation_promise();
-                    self.module_recs.get_mut(m).unwrap().top_promise = Some(p);
-                }
-            }
-            self.inner_module_evaluation_async(key, &mut Vec::new(), &mut 0);
+            self.start_evaluation_batch(key);
             return Ok(());
         }
         let deps = rec.dep_keys.clone();
@@ -2606,15 +2635,7 @@ impl Interp {
         }
         // Same batch machinery as a top-level Evaluate(): pre-create the graph's promises and
         // run InnerModuleEvaluation (awaits park; siblings continue; ancestors cascade).
-        let mut graph = Vec::new();
-        self.collect_eager_graph(key, &mut graph);
-        for m in &graph {
-            if !self.module_recs[m].evaluated && self.module_recs[m].top_promise.is_none() {
-                let p = self.new_evaluation_promise();
-                self.module_recs.get_mut(m).unwrap().top_promise = Some(p);
-            }
-        }
-        self.inner_module_evaluation_async(key, &mut Vec::new(), &mut 0);
+        self.start_evaluation_batch(key);
         self.module_recs[key].top_promise.unwrap_or_else(|| {
             let p = self.new_evaluation_promise();
             match self.module_recs[key].eval_error {
