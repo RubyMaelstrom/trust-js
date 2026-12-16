@@ -19,6 +19,8 @@ mod atomics;
 mod collections;
 pub(crate) use collections::{map_get, map_set, weak_map_get};
 mod dataview;
+#[cfg(feature = "embed")]
+pub(crate) use dataview::dv_view_len;
 mod date;
 pub(crate) use date::system_time_zone;
 #[cfg(test)]

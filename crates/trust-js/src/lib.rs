@@ -1475,8 +1475,8 @@ pub mod embed {
     pub use crate::modules::{DynamicImport, ImportAction, ImportMetaResolve, ScriptMetadata};
     pub use crate::scope::{
         BigInt, Ctx, EvalError, HostJobContextEnter, HostJobContextLeave, IndexedLength,
-        IndexedNames, JsString, NamedMembership, NativeCaptureFn, NativeFn, Object, Symbol, Value,
-        ValueKind, ValueList,
+        IndexedNames, JsString, NamedMembership, NativeCaptureFn, NativeFn, Object, ObjectBrand,
+        Symbol, Value, ValueKind, ValueList,
     };
     pub use crate::value::{
         NativeCallableRetained, NativeCaptures, NativeRetainedMemoryVisitor,

@@ -64,6 +64,37 @@ pub enum ValueKind<'s> {
     Obj(Object<'s>) = 8,
 }
 
+/// An object's built-in internal slots as observed by a host without
+/// executing JavaScript. A host platform object can have further slots
+/// even when its ECMAScript representation is ordinary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ObjectBrand {
+    Ordinary,
+    Array,
+    Boolean,
+    Number,
+    String,
+    BigInt,
+    Date,
+    RegExp,
+    Map,
+    Set,
+    Error,
+    ArrayBuffer,
+    SharedArrayBuffer,
+    TypedArray {
+        length_tracking: bool,
+    },
+    DataView {
+        length_tracking: bool,
+    },
+    /// A detached buffer, or a view outside its current buffer.
+    InvalidBufferSource,
+    /// Other built-in objects, including proxies (regardless of target).
+    Other,
+}
+
 /// An object of the scope `'s`: the address of its cell, with no access to the cell itself.
 /// Use it through the scope's [`Ctx`] (or [`Object::get`], [`Object::set`], [`Object::call`]);
 /// two `Object`s are equal when they are the same object.
@@ -1614,6 +1645,102 @@ impl<'s> Ctx<'s> {
     /// one.
     pub fn object_addr(&self, v: &Value<'s>) -> Option<usize> {
         self.interp.object_addr(v.as_internal())
+    }
+
+    /// Classify a value by its own ECMAScript slots, independent of
+    /// Realm, prototype and expando properties. Returns None for a
+    /// primitive. No Proxy traps or getters run. In particular, a host
+    /// serializing a buffer view can preserve an auto length and apply
+    /// ECMA-262 IsArrayBufferViewOutOfBounds even for a zero-length view.
+    pub fn object_brand(&self, value: &Value<'s>) -> Option<ObjectBrand> {
+        use crate::ordered_collection::CollectionKind;
+        use crate::value::{Gc, ObjectKind};
+        use ObjectBrand as Brand;
+
+        let object = value.as_internal().as_obj()?;
+        let body = object.borrow();
+        let interp = self.it_ref();
+        Some(match &body.kind {
+            ObjectKind::BoolWrap(_) => Brand::Boolean,
+            ObjectKind::NumWrap(_) => Brand::Number,
+            ObjectKind::StrWrap(_) => Brand::String,
+            ObjectKind::BigIntWrap(_) => Brand::BigInt,
+            ObjectKind::RegExp(_) => Brand::RegExp,
+            ObjectKind::Error(_) => Brand::Error,
+            ObjectKind::Array => Brand::Array,
+            ObjectKind::Collection(data) => match data.kind() {
+                CollectionKind::Map => Brand::Map,
+                CollectionKind::Set => Brand::Set,
+            },
+            ObjectKind::ArrayBuffer(buffer) if buffer.data.is_none() => Brand::InvalidBufferSource,
+            ObjectKind::ArrayBuffer(buffer) if buffer.shared().is_some() => {
+                Brand::SharedArrayBuffer
+            }
+            ObjectKind::ArrayBuffer(_) => Brand::ArrayBuffer,
+            ObjectKind::DataView(view) => {
+                if crate::builtins::dv_view_len(interp, view).is_none() {
+                    Brand::InvalidBufferSource
+                } else {
+                    Brand::DataView {
+                        length_tracking: view.track,
+                    }
+                }
+            }
+            ObjectKind::TypedArray(view) => {
+                if interp.ta_len(&view.info).is_none() {
+                    Brand::InvalidBufferSource
+                } else {
+                    Brand::TypedArray {
+                        length_tracking: view.info.track,
+                    }
+                }
+            }
+            ObjectKind::Plain if body.internal_slots().contains("#\u{0}date_ms") => Brand::Date,
+            ObjectKind::Plain => {
+                let address = Gc::as_ptr(&object) as usize;
+                // These slots belong to the object's home interpreter.
+                let special = interp.metadata_owner(address, |owner, key| {
+                    owner.promises.contains_key(&key)
+                        || owner.generators.contains_key(&key)
+                        || owner.weak_refs.contains_key(&key)
+                        || owner.finalization_registries.contains_key(&key)
+                        || owner.module_ns.contains_key(&key)
+                });
+                if special.is_some() {
+                    Brand::Other
+                } else {
+                    Brand::Ordinary
+                }
+            }
+            _ => Brand::Other,
+        })
+    }
+
+    /// The frame lines of an Error, excluding the dynamically computed
+    /// name and message. Does not call the stack accessor or any JS code.
+    pub fn error_stack_frames(&self, value: &Value<'s>) -> Option<Rc<str>> {
+        let object = value.as_internal().as_obj()?;
+        let mut body = object.borrow_mut();
+        match &mut body.kind {
+            crate::value::ObjectKind::Error(Some(trace)) => Some(trace.lines()),
+            _ => None,
+        }
+    }
+
+    /// Restore an Error's internal trace from a host serialization, preserving
+    /// the inherited Error.prototype.stack accessor. None disables the trace.
+    /// Returns false if the target does not have [[ErrorData]].
+    pub fn set_error_stack_frames(&mut self, value: &Value<'s>, lines: Option<Rc<str>>) -> bool {
+        use crate::value::ObjectKind;
+        let Some(object) = value.as_internal().as_obj() else {
+            return false;
+        };
+        let mut body = object.borrow_mut();
+        if !matches!(body.kind, ObjectKind::Error(_)) {
+            return false;
+        }
+        body.kind = ObjectKind::error(lines.map(crate::stack_trace::StackTrace::from_lines));
+        true
     }
 
     /// Whether `v` is a Proxy (Node's `util.types.isProxy()`).

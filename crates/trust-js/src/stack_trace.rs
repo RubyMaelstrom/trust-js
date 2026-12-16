@@ -798,6 +798,20 @@ pub(crate) struct StackTrace {
 }
 
 impl StackTrace {
+    /// Restore a trace across an embedding boundary. Only formatted
+    /// frame lines survive. Deserialization cannot retain source objects
+    /// or introduce GC edges back to the originating Realm.
+    #[cfg(feature = "embed")]
+    pub(crate) fn from_lines(lines: Rc<str>) -> Box<Self> {
+        let mut trace = Box::new(Self {
+            frames: Vec::new(),
+            lines: Some(lines),
+            charge: Default::default(),
+        });
+        trace.settle_charge();
+        trace
+    }
+
     /// Each frame's name (engine strings: GC edges).
     pub(crate) fn for_each_name(&self, mut f: impl FnMut(&LStr)) {
         for frame in &self.frames {

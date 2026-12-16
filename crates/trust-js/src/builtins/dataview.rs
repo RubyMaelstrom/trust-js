@@ -34,7 +34,7 @@ fn dv_len_for_buffer(blen: usize, off: usize, len: usize, track: bool) -> Option
 }
 
 /// GetViewByteLength, including detachment and a fixed view becoming out of bounds.
-fn dv_view_len(i: &Interp, view: &DataViewData) -> Option<usize> {
+pub(crate) fn dv_view_len(i: &Interp, view: &DataViewData) -> Option<usize> {
     dv_len_for_buffer(
         i.array_buffer_byte_length(&view.buffer)?,
         view.offset,

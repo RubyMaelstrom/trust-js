@@ -365,3 +365,147 @@ fn host_global_receiver_never_retargets_a_realm_bound_object() {
         );
     }
 }
+
+#[test]
+fn host_object_brand_ignores_user_hooks_and_observes_live_view_slots() {
+    use crate::embed::ObjectBrand::*;
+    for tier in TIERS {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(0);
+        engine.scope(|cx| {
+            let mut check = |src: &str, expected| {
+                let v = cx.eval_value(src).unwrap().expect("fixture");
+                assert_eq!(cx.object_brand(&v), expected, "{tier:?}: {src}");
+            };
+            check("42", None);
+            for (src, brand) in [
+                ("(class { #field=0 })", Other),
+                ("new (class { #field=0 })", Ordinary),
+                ("Object.create(Number.prototype)", Ordinary),
+                ("Object.setPrototypeOf(new Number(-0),null)", Number),
+                ("Object(false)", Boolean),
+                ("Object(32n)", BigInt),
+                ("Object('x')", String),
+                ("Object(Symbol())", Other),
+                ("new Map", Map),
+                ("new Set", Set),
+                ("new WeakMap", Other),
+                ("(function(){return arguments})(1)", Other),
+                ("Object.setPrototypeOf(/x/,null)", RegExp),
+                ("new Date(NaN)", Date),
+                ("new TypeError", Error),
+                ("Promise.resolve(42)", Other),
+                ("(function*(){})()", Other),
+                ("new WeakRef({})", Other),
+                ("new FinalizationRegistry(()=>{})", Other),
+                (
+                    "new Proxy([],{get(){throw 1},getPrototypeOf(){throw 2}})",
+                    Other,
+                ),
+                ("Object.setPrototypeOf([],null)", Array),
+                (
+                    "new SharedArrayBuffer(8,{maxByteLength:16})",
+                    SharedArrayBuffer,
+                ),
+                (
+                    "const buf=new ArrayBuffer(8,{maxByteLength:20});buf",
+                    ArrayBuffer,
+                ),
+                (
+                    "const auto=new Uint16Array(buf,4);auto",
+                    TypedArray {
+                        length_tracking: true,
+                    },
+                ),
+                (
+                    "const fixed=new Uint16Array(buf,4,2);fixed",
+                    TypedArray {
+                        length_tracking: false,
+                    },
+                ),
+                (
+                    "const dv=new DataView(buf,4);dv",
+                    DataView {
+                        length_tracking: true,
+                    },
+                ),
+                (
+                    "const dv0=new DataView(buf,4,0);dv0",
+                    DataView {
+                        length_tracking: false,
+                    },
+                ),
+                (
+                    "buf.resize(4);auto",
+                    TypedArray {
+                        length_tracking: true,
+                    },
+                ),
+                ("fixed", InvalidBufferSource),
+                (
+                    "dv0",
+                    DataView {
+                        length_tracking: false,
+                    },
+                ),
+                ("buf.resize(3);dv0", InvalidBufferSource),
+                ("dv", InvalidBufferSource),
+                ("auto", InvalidBufferSource),
+                (
+                    "buf.resize(8);fixed",
+                    TypedArray {
+                        length_tracking: false,
+                    },
+                ),
+                ("buf.transfer();buf", InvalidBufferSource),
+                ("fixed", InvalidBufferSource),
+            ] {
+                check(src, Some(brand));
+            }
+        });
+    }
+}
+
+#[test]
+fn host_copies_error_stack_frames_without_invoking_js() {
+    for tier in TIERS {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(0);
+        engine.scope(|cx| {
+            let source = cx
+                .eval_value(
+                    r#"
+                function capture() {return new Error("old")}
+                const err=capture();
+                for (const prop of ["name","message","stack"])
+                    Object.defineProperty(err,prop,{get(){throw "trap"}});
+                err
+            "#,
+                )
+                .unwrap()
+                .expect("fixture");
+            let lines = cx.error_stack_frames(&source).expect("internal frames");
+            assert!(lines.contains("capture"));
+            let target = cx
+                .eval_value("const copy = new TypeError('new'); copy")
+                .unwrap()
+                .expect("fixture");
+            assert!(cx.set_error_stack_frames(&target, Some(lines.clone())));
+            assert_eq!(
+                cx.eval_value("Object.hasOwn(copy,'stack') ? 'own' : copy.stack")
+                    .unwrap()
+                    .expect("accessor")
+                    .as_text()
+                    .as_deref(),
+                Some(format!("TypeError: new{lines}").as_str())
+            );
+            assert!(cx.set_error_stack_frames(&target, None));
+            assert!(cx.error_stack_frames(&target).is_none());
+            assert!(!cx.set_error_stack_frames(&Value::Null, None));
+            let plain = cx.eval_value("({})").unwrap().expect("fixture");
+            assert!(!cx.set_error_stack_frames(&plain, Some(lines)));
+        });
+    }
+}
