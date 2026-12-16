@@ -457,6 +457,29 @@ impl Interp {
         self.module_recs.get(evaluation_key)?.top_promise
     }
 
+    /// Enter through the module's load authority. Scoped and string-valued
+    /// entry points share the same linking, evaluation and promise selection.
+    pub(crate) fn module_entry(
+        &mut self,
+        src: &str,
+        key: &str,
+        response_url: Option<&str>,
+    ) -> (Result<Value, Abrupt>, Option<Value>) {
+        let authority = self.default_load_authority();
+        self.with_author_entry(|interp| {
+            let origin = interp.new_referrer_record(
+                None,
+                Some(std::rc::Rc::from(interp.import_base.as_str())),
+                authority,
+                crate::agent_control::ReferrerKind::Realm,
+            );
+            interp.with_runtime_origin(Some(origin), |interp| {
+                let result = interp.load_module(key, src, response_url);
+                (result, interp.module_evaluation_promise(key))
+            })
+        })
+    }
+
     /// Load, link, and evaluate the module identified by canonical `key` (with initial `src`),
     /// returning its namespace object.
     pub(crate) fn load_module(
@@ -580,6 +603,41 @@ impl Interp {
     // --- Parse phase --------------------------------------------------------------------------
 
     #[cfg(feature = "embed")]
+    pub(crate) fn prepare_module_requests(
+        &mut self,
+        key: &str,
+        base: &str,
+        src: &str,
+    ) -> Vec<(String, Option<String>)> {
+        self.prepare_module_source(key, base, src);
+        let key = authority_module_key(self.realm_id, self.default_load_authority(), key);
+        match self.prepared_modules.get(&key) {
+            Some(PreparedModule::Source(body, _)) => module_dependency_specifiers(body)
+                .into_iter()
+                .map(|(s, kind)| (crate::jstr::to_text(&s).into_owned(), kind))
+                .collect(),
+            Some(PreparedModule::Error { .. }) => vec![],
+            None if self.module_recs.contains_key(&key) => vec![],
+            // The eager AST budget is an optimization, never a limit on module graphs.
+            None => crate::inspect_module(src)
+                .map(|m| m.requests)
+                .unwrap_or_default(),
+        }
+    }
+
+    #[cfg(feature = "embed")]
+    fn room_for_preparation(&self, len: usize) -> bool {
+        self.prepared_modules.len() < 256
+            && self
+                .prepared_modules
+                .values()
+                .map(|m| m.text().len())
+                .sum::<usize>()
+                .saturating_add(len)
+                <= 32 * 1024 * 1024
+    }
+
+    #[cfg(feature = "embed")]
     pub(crate) fn prepare_module_source(&mut self, key: &str, base: &str, src: &str) {
         let authority = self.default_load_authority();
         if !self.authority_is_live(authority) {
@@ -591,10 +649,7 @@ impl Interp {
         }
         // Bound eagerly retained ASTs. Module creation can also parse on demand, as it does
         // for an ordinary import. Pending jobs and evaluated records own their own state.
-        let retained_bytes: usize = self.prepared_modules.values().map(|m| m.text().len()).sum();
-        if self.prepared_modules.len() >= 256
-            || retained_bytes.saturating_add(src.len()) > 32 * 1024 * 1024
-        {
+        if !self.room_for_preparation(src.len()) {
             return;
         }
         let origin = crate::stack_trace::SourceOrigin::new(base);
@@ -672,8 +727,31 @@ impl Interp {
                         .as_deref()
                         .unwrap_or_else(|| module_map_url(key)),
                 );
-                let (body, source) = crate::parser::parse_module_from(&text, Some(&origin))
-                    .map_err(|e| self.throw("SyntaxError", e.message))?;
+                let (body, source) = match crate::parser::parse_module_from(&text, Some(&origin)) {
+                    Ok(parsed) => parsed,
+                    Err(e) => {
+                        let error = self.make_error("SyntaxError", e.message);
+                        // HTML #fetch-a-single-module-script stores a successful fetch
+                        // even on parse failure. Another parent sees the same error
+                        // object, independently of the graph-loading rollback.
+                        #[cfg(feature = "embed")]
+                        if self.host::<ImportMetaHook>().is_some()
+                            && self.room_for_preparation(text.len())
+                        {
+                            self.prepared_modules.insert(
+                                key.to_owned(),
+                                PreparedModule::Error {
+                                    text: text.into_owned(),
+                                    response_url: response_url
+                                        .clone()
+                                        .unwrap_or_else(|| module_meta_url(key)),
+                                    error,
+                                },
+                            );
+                        }
+                        return Err(Abrupt::Throw(error));
+                    }
+                };
                 // The Module Record is the ScriptOrModule of its code; it refers by its URL.
                 source.set_referrer(
                     response_url

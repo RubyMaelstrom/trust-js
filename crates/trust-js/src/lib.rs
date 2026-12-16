@@ -1108,19 +1108,7 @@ impl Engine {
     ) -> Result<ExecutionOutcome, ParseError> {
         self.interp.activate_gc_heap();
         self.set_fetched_module_loader(loader);
-        let authority = self.interp.default_load_authority();
-        let (result, evaluation) = self.interp.with_author_entry(|interp| {
-            let origin = interp.new_referrer_record(
-                None,
-                Some(std::rc::Rc::from(interp.import_base.as_str())),
-                authority,
-                crate::agent_control::ReferrerKind::Realm,
-            );
-            interp.with_runtime_origin(Some(origin), |interp| {
-                let result = interp.load_module(key, src, response_url);
-                (result, interp.module_evaluation_promise(key))
-            })
-        });
+        let (result, evaluation) = self.interp.module_entry(src, key, response_url);
         Ok(self.finish_host_execution(result, evaluation, false))
     }
 
@@ -2094,6 +2082,46 @@ mod iterator_result_tests;
 mod module_host_context_tests {
     use super::*;
     use crate::bytecode::Tier;
+
+    #[test]
+    fn scoped_module_script_preserves_parse_errors_and_evaluation_promises() {
+        let mut engine = Engine::new();
+        engine.set_host_job_context(17);
+        engine.set_import_meta_resolver(|_, _, _| Box::new(|_| None));
+        engine.set_module_loader(|name, _| {
+            assert_eq!(name, "./bad");
+            Some(("https://test.invalid/bad".into(), "export default +".into()))
+        });
+        engine.scope(|cx| {
+            let url = "https://test.invalid/entry";
+            let src = "export * from './bad';";
+            assert_eq!(
+                cx.prepare_module_requests(url, url, src),
+                vec![("./bad".to_string(), None)]
+            );
+            let Err(embed::EvalError::Throw(first)) =
+                cx.eval_module_script_interruptible(src, url, None)
+            else {
+                panic!("nested syntax error");
+            };
+            let Err(embed::EvalError::Throw(second)) = cx.eval_module_script_interruptible(
+                "export default +",
+                "https://test.invalid/bad",
+                None,
+            ) else {
+                panic!("direct syntax error");
+            };
+            assert!(cx.values_strict_equal(&first, &second));
+
+            let url = "https://test.invalid/throws";
+            let src = "throw {foo: 1};";
+            let p = cx.eval_module_script_interruptible(src, url, None).unwrap();
+            let again = cx.eval_module_script_interruptible(src, url, None).unwrap();
+            assert!(cx.values_strict_equal(&p, &again));
+            assert!(cx.values_strict_equal(&p, &cx.module_evaluation_promise(url).unwrap()));
+            cx.mark_promise_handled(&p);
+        });
+    }
 
     #[test]
     fn import_meta_resolver_binds_response_url_and_settings_before_coercion() {

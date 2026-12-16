@@ -1906,6 +1906,48 @@ impl<'s> Ctx<'s> {
             .map(eval_result)
     }
 
+    /// Prepare a module without fetching, linking or evaluating it. The
+    /// requests, in source order, let the browser start loading descendants
+    /// while parsing continues. A syntax error has no requests and is
+    /// reported on execution.
+    pub fn prepare_module_requests(
+        &mut self,
+        key: &str,
+        base: &str,
+        src: &str,
+    ) -> Vec<(String, Option<String>)> {
+        self.it().prepare_module_requests(key, base, src)
+    }
+
+    /// HTML #run-a-module-script. Returns the evaluation promise, including
+    /// synchronous evaluation failures. Before evaluation, loading and
+    /// linking failures return the original thrown value. The host owns the
+    /// microtask checkpoint and can attach reactions before it runs.
+    pub fn eval_module_script_interruptible(
+        &mut self,
+        src: &str,
+        key: &str,
+        response_url: Option<&str>,
+    ) -> Result<Value<'s>, EvalError<'s>> {
+        let interp = self.it();
+        let (result, promise) = interp.module_entry(src, key, response_url);
+        if let Err(Abrupt::Interrupt(reason)) = result {
+            interp.cancel_agent_checkpoint();
+            return Err(EvalError::Interrupted(reason));
+        }
+        if let Some(promise) = promise {
+            return Ok(Value::from_internal(promise));
+        }
+        match result {
+            Err(failure) => Err(EvalError::Throw(Value::from_internal(abrupt_value(
+                failure,
+            )))),
+            Ok(_) => Err(EvalError::Throw(
+                self.make_error("TypeError", "Missing module evaluation promise"),
+            )),
+        }
+    }
+
     /// The promise of a loaded module's evaluation, top-level await included.
     pub fn module_evaluation_promise(&self, key: &str) -> Option<Value<'s>> {
         self.interp
