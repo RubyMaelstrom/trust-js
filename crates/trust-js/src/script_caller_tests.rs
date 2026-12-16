@@ -286,3 +286,67 @@ fn non_browser_hosts_keep_the_default_job_callbacks() {
     engine.run_microtasks();
     assert_eq!(*seen.borrow(), ["./job.js <- https://doc.test/page.html"]);
 }
+
+#[test]
+fn host_snapshot_frames_do_not_replace_the_author_script_caller() {
+    // HTML #incumbent-settings-object. Forwarding a native operation
+    // through host-written proxy traps must preserve the original Realm.
+    // The same code in a normal snapshot IS author code.
+    let implementation = r#"
+        function inner() { return caller(); }
+        function outer(func) { return func ? func() : inner(); }
+        globalThis.forward = new Proxy({}, {
+            get() { return outer(); },
+            set(_, key, got) { globalThis.observed = inner() === got; return true; }
+        });
+    "#;
+    for host in [false, true] {
+        let snapshot = if host {
+            crate::compile_host_snapshot(implementation).unwrap()
+        } else {
+            crate::compile_snapshot(implementation).unwrap()
+        };
+        for tier in [
+            crate::bytecode::Tier::Interp,
+            crate::bytecode::Tier::Bytecode,
+            crate::bytecode::Tier::Jit,
+        ] {
+            let mut engine = Engine::new();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(0);
+            engine.define_global("caller", 0, |ctx, _, _| Ok(ctx.script_caller_global()));
+            engine.scope(|cx| {
+                let root = cx.global_this();
+                let child = cx.create_embed_realm();
+                assert!(cx.member_set(&root, "child", child).is_ok());
+                assert!(cx.member_set(&child, "parent", root).is_ok());
+                assert!(cx.member_set(&child, "host", Value::Bool(host)).is_ok());
+            });
+            assert!(matches!(
+                engine.eval_snapshot(&snapshot, false).unwrap(),
+                crate::Completion::Value(_)
+            ));
+            let result = engine
+                .eval(
+                    r#"
+                child.eval(`
+                    function test() {
+                        const expected = host ? globalThis : parent;
+                        parent.forward.location = expected;
+                        return parent.observed && parent.forward.key === expected &&
+                            parent.outer(() => parent.caller()) === globalThis;
+                    }
+                    globalThis.viaEval = test();
+                `);
+                child.eval("viaEval") && child.test() && forward.x === globalThis
+            "#,
+                    false,
+                )
+                .unwrap();
+            assert!(
+                matches!(result, crate::Completion::Value(ref v) if v=="true"),
+                "{tier:?} host={host}"
+            );
+        }
+    }
+}

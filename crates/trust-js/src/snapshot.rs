@@ -43,7 +43,7 @@ use crate::token::{KEYWORDS, PUNCTUATORS};
 
 const MAGIC: u32 = 0x4c_53_4e_31; // "LSN1"
 /// Bump on any AST or format change. A mismatch makes `decode` fail → caller re-parses.
-const VERSION: u32 = 6;
+const VERSION: u32 = 7;
 /// Snapshots are an optimization for trusted build-time glue, but the public embedding API can be
 /// handed arbitrary bytes. Keep corrupt data from turning its length fields into unbounded work.
 const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
@@ -1585,7 +1585,8 @@ fn enc_function_inner(w: &mut Writer, f: &Function, run_once: bool) {
         | (f.is_fn_expr as u8) << 6
         | (f.default_ctor as u8) << 7;
     w.u8(flags);
-    w.u8(f.self_hosted as u8 | (run_once as u8) << 1);
+    let host_snapshot = f.host_snapshot || !w.include_source;
+    w.u8(f.self_hosted as u8 | (run_once as u8) << 1 | (host_snapshot as u8) << 2);
     if w.include_source {
         enc_opt_rcstr(w, &f.source);
     } else {
@@ -1613,7 +1614,7 @@ fn dec_function_inner(r: &mut Reader) -> R<Function> {
     let body = dec_function_body(r)?;
     let flags = r.u8()?;
     let more_flags = r.u8()?;
-    if more_flags > 3 {
+    if more_flags > 7 {
         return Err("snapshot: invalid function flags".into());
     }
     let self_hosted = more_flags & 1 != 0;
@@ -1633,6 +1634,7 @@ fn dec_function_inner(r: &mut Reader) -> R<Function> {
         is_fn_expr: flags & 64 != 0,
         default_ctor: flags & 128 != 0,
         self_hosted,
+        host_snapshot: more_flags & 4 != 0,
         run_once,
         source,
         // A snapshot keeps no source positions: its frames print like built-ins (or not at all).

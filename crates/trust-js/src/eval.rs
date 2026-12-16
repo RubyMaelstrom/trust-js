@@ -9642,6 +9642,7 @@ fn default_constructor(derived: bool, class: &Class) -> Function {
         is_fn_expr: false,
         default_ctor: derived,
         self_hosted: false,
+        host_snapshot: false,
         run_once: false,
         source: None,
         script: class.script.clone(),

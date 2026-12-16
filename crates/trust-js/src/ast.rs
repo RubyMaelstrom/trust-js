@@ -812,6 +812,9 @@ pub struct Function {
     /// that source's intrinsic operations, and rendered as a NativeFunction (it has no `source`).
     /// Never set for author code.
     pub self_hosted: bool,
+    /// A platform operation from an embedder's implementation snapshot.
+    /// Independent of source availability and the engine's intrinsic syntax.
+    pub(crate) host_snapshot: bool,
     /// Run-once bootstrap code of a static host snapshot: a function expression that the
     /// snapshot's top-level code, or the body of another such function, calls immediately and
     /// outside any loop or class (`(function () { … })()`), so it runs once in each Realm that
@@ -867,6 +870,7 @@ impl Clone for Function {
             is_fn_expr,
             default_ctor,
             self_hosted,
+            host_snapshot,
             run_once,
             source,
             script,
@@ -890,6 +894,7 @@ impl Clone for Function {
             is_fn_expr: *is_fn_expr,
             default_ctor: *default_ctor,
             self_hosted: *self_hosted,
+            host_snapshot: *host_snapshot,
             run_once: *run_once,
             source: source.clone(),
             script: script.clone(),

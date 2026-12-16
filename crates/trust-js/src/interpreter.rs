@@ -8269,18 +8269,27 @@ impl Interp {
     /// own Realm is its *receiver* context, not necessarily its script caller.
     /// ECMA-262 PrepareForOrdinaryCall / BuiltinCallOrConstruct / ScriptEvaluation.
     ///
-    /// Host-written JavaScript is still JavaScript here. Embedders implementing
-    /// HTML incumbent settings must additionally handle their platform shims and
-    /// the backup incumbent context of Web IDL callbacks.
+    /// HTML #incumbent-settings-object. A platform binding implemented
+    /// with a host snapshot acts as a built-in for caller attribution,
+    /// even through several helpers and proxy traps. Stop at the latest
+    /// script or callback boundary; that boundary supplies the fallback.
     pub fn script_caller_global(&self) -> Value {
         let floor = self.script_entry.map_or(0, |(_, depth)| depth);
         let key = self
             .fn_frames
             .get(floor..)
-            .and_then(|frames| frames.last())
-            .and_then(|frame| match &frame.callee().borrow().kind {
-                ObjectKind::User(user) => Some(user.realm),
-                _ => None,
+            .and_then(|frames| {
+                frames
+                    .iter()
+                    .rev()
+                    .find_map(|frame| match &frame.callee().borrow().kind {
+                        ObjectKind::User(user)
+                            if !user.func.self_hosted && !user.func.host_snapshot =>
+                        {
+                            Some(user.realm)
+                        }
+                        _ => None,
+                    })
             })
             .or_else(|| self.script_entry.map(|(realm, _)| realm));
         key.and_then(|key| self.realms.get(&key))

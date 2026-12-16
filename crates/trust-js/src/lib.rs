@@ -681,7 +681,8 @@ pub fn compile_snapshot(src: &str) -> Result<Vec<u8>, String> {
 /// source-unavailable behavior permitted by ECMA-262 HostHasSourceTextAvailable:
 /// Function.prototype.toString uses NativeFunction syntax for these callables.
 /// Ordinary snapshots and subsequently parsed author/eval/Function code retain
-/// their source. This does not alter execution, constructibility, or descriptors,
+/// their source. Host operations are transparent to script caller attribution
+/// (`Ctx::script_caller_global`). This leaves execution and descriptors intact,
 /// and does not by itself implement the rest of Web IDL's function-object rules.
 pub fn compile_host_snapshot(src: &str) -> Result<Vec<u8>, String> {
     let body =

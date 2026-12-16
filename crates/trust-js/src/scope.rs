@@ -1861,7 +1861,8 @@ impl<'s> Ctx<'s> {
         self.it().release_host_job_context(context)
     }
 
-    /// Global of the topmost executing Script, Module, eval or ECMAScript function.
+    /// Global of the topmost executing author Script, Module, eval or
+    /// ECMAScript function. Host snapshot helpers are transparent.
     pub fn script_caller_global(&self) -> Value<'s> {
         Value::from_internal(self.interp.script_caller_global())
     }
