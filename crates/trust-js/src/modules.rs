@@ -660,21 +660,10 @@ impl Interp {
         };
         let mut eager: Vec<String> = Vec::new();
         for stmt in rec.body.iter() {
-            let (spec, defers) = match stmt {
-                Stmt::Import(decl) => (
-                    dep_map_key(&decl.source, decl.attr_type.as_deref()),
-                    !decl.specs.is_empty()
-                        && decl
-                            .specs
-                            .iter()
-                            .all(|s| matches!(s, crate::ast::ImportSpec::DeferNamespace(_))),
-                ),
-                Stmt::ExportNamed {
-                    source: Some(src), ..
-                }
-                | Stmt::ExportAll { source: src, .. } => (src.to_string(), false),
-                _ => continue,
+            let Some((source, attributes, defers)) = static_request(stmt) else {
+                continue;
             };
+            let spec = dep_map_key(source, attributes.module_type());
             if defers {
                 continue;
             }
@@ -690,26 +679,21 @@ impl Interp {
     // --- Parse phase --------------------------------------------------------------------------
 
     #[cfg(feature = "embed")]
-    pub(crate) fn prepare_module_requests(
+    pub(crate) fn prepare_module_inspection(
         &mut self,
         key: &str,
         base: &str,
         src: &str,
         line: u32,
-    ) -> Vec<(String, Option<String>)> {
+    ) -> crate::ModuleInspection {
         self.prepare_module_source_at(key, base, src, line);
         let key = authority_module_key(self.realm_id, self.default_load_authority(), key);
         match self.prepared_modules.get(&key) {
-            Some(PreparedModule::Source(body, _)) => module_dependency_specifiers(body)
-                .into_iter()
-                .map(|(s, kind)| (crate::jstr::to_text(&s).into_owned(), kind))
-                .collect(),
-            Some(PreparedModule::Error { .. }) => vec![],
-            None if self.module_recs.contains_key(&key) => vec![],
+            Some(PreparedModule::Source(body, _)) => crate::ModuleInspection::from_body(body),
+            Some(PreparedModule::Error { .. }) => Default::default(),
+            None if self.module_recs.contains_key(&key) => Default::default(),
             // The eager AST budget is an optimization, never a limit on module graphs.
-            None => crate::inspect_module(src)
-                .map(|m| m.requests)
-                .unwrap_or_default(),
+            None => crate::inspect_module(src).unwrap_or_default(),
         }
     }
 
@@ -898,41 +882,34 @@ impl Interp {
         // A dependency evaluates lazily only if *every* clause naming it is an `import defer`.
         let mut defer_specs: HashMap<String, bool> = HashMap::new();
         for stmt in body.iter() {
-            let (spec, defers) = match stmt {
-                Stmt::Import(decl) => (
-                    decl.source.to_string(),
-                    !decl.specs.is_empty()
-                        && decl
-                            .specs
-                            .iter()
-                            .all(|s| matches!(s, ImportSpec::DeferNamespace(_))),
-                ),
-                Stmt::ExportNamed {
-                    source: Some(src), ..
-                }
-                | Stmt::ExportAll { source: src, .. } => (src.to_string(), false),
-                _ => continue,
+            let Some((source, attributes, defers)) = static_request(stmt) else {
+                continue;
             };
+            if matches!(attributes, ImportAttributes::Unsupported) {
+                return Err(self.throw("SyntaxError", "unsupported import attribute"));
+            }
+            let spec = dep_map_key(source, attributes.module_type());
             let e = defer_specs.entry(spec).or_insert(true);
             *e = *e && defers;
         }
-        for (spec, attr_type) in module_dependency_specifiers(&body) {
+        for (spec, attributes, _) in body.iter().filter_map(static_request) {
+            let attr_type = attributes.module_type();
             // The map key carries the attribute: the same specifier imported plainly AND with
             // `with { type: ... }` is two different dependencies.
-            let map_key = dep_map_key(&spec, attr_type.as_deref());
+            let map_key = dep_map_key(spec, attr_type);
             if resolved.contains_key(&map_key) {
                 continue;
             }
             // The host-defined '<module source>' specifier resolves only in the source phase: it
             // gets a ModuleSource object but no module record.
             if spec == "<module source>" {
-                resolved.insert(map_key, spec);
+                resolved.insert(map_key, spec.to_owned());
                 continue;
             }
-            let (canon, dsrc) = self.fetch_module(&spec, referrer, attr_type.as_deref())?;
+            let (canon, dsrc) = self.fetch_module(spec, referrer, attr_type)?;
             // A `with { type: ... }` dependency is a synthetic module (JSON/text/bytes) — keyed
             // separately from any ordinary module of the same file.
-            let canon = typed_module_key(canon, attr_type.as_deref());
+            let canon = typed_module_key(canon, attr_type);
             resolved.insert(map_key, canon.clone());
             if !dep_keys.contains(&canon) {
                 dep_keys.push(canon.clone());
@@ -1232,7 +1209,10 @@ impl Interp {
     fn link_imports(&mut self, key: &str, body: &[Stmt], env: &Env) -> Result<(), Abrupt> {
         for stmt in body {
             let Stmt::Import(decl) = stmt else { continue };
-            let dep = self.resolved_key(key, &dep_map_key(&decl.source, decl.attr_type.as_deref()));
+            let dep = self.resolved_key(
+                key,
+                &dep_map_key(&decl.source, decl.attributes.module_type()),
+            );
             for spec in &decl.specs {
                 match spec {
                     ImportSpec::Namespace(local) => {
@@ -1753,21 +1733,10 @@ impl Interp {
             }
         };
         for stmt in body.iter() {
-            let (spec, defers) = match stmt {
-                Stmt::Import(decl) => (
-                    dep_map_key(&decl.source, decl.attr_type.as_deref()),
-                    !decl.specs.is_empty()
-                        && decl
-                            .specs
-                            .iter()
-                            .all(|s| matches!(s, crate::ast::ImportSpec::DeferNamespace(_))),
-                ),
-                Stmt::ExportNamed {
-                    source: Some(src), ..
-                }
-                | Stmt::ExportAll { source: src, .. } => (src.to_string(), false),
-                _ => continue,
+            let Some((source, attributes, defers)) = static_request(stmt) else {
+                continue;
             };
+            let spec = dep_map_key(source, attributes.module_type());
             let Some(k) = resolved.get(&spec) else {
                 continue;
             };
@@ -1782,21 +1751,10 @@ impl Interp {
         // position (the defer clause never pulls it forward).
         let mut merged: Vec<String> = Vec::new();
         for stmt in body.iter() {
-            let (spec, defers) = match stmt {
-                Stmt::Import(decl) => (
-                    dep_map_key(&decl.source, decl.attr_type.as_deref()),
-                    !decl.specs.is_empty()
-                        && decl
-                            .specs
-                            .iter()
-                            .all(|s| matches!(s, crate::ast::ImportSpec::DeferNamespace(_))),
-                ),
-                Stmt::ExportNamed {
-                    source: Some(src), ..
-                }
-                | Stmt::ExportAll { source: src, .. } => (src.to_string(), false),
-                _ => continue,
+            let Some((source, attributes, defers)) = static_request(stmt) else {
+                continue;
             };
+            let spec = dep_map_key(source, attributes.module_type());
             if let Some(k) = resolved.get(&spec) {
                 let is_defer_only = defer_seen.contains(k) && !eager.contains(k);
                 let place = if is_defer_only { true } else { !defers };
@@ -2592,14 +2550,18 @@ impl Interp {
 
     /// A failure of the static request list belongs to that graph, unlike
     /// an individual fetch failure or an unsuccessful Link operation.
-    pub(crate) fn reject_dynamic_module_graph(&mut self, requests: &[u64]) {
+    pub(crate) fn reject_dynamic_module_graph(
+        &mut self,
+        requests: &[u64],
+        kind: &str,
+        message: &str,
+    ) {
         let mut failure = None;
         for &id in requests {
             self.with_pending_module_load(id, |target, pending| {
                 let owner = (pending.authority, target.realm_id);
                 if !matches!(&failure, Some((previous, _)) if *previous == owner) {
-                    let error = target
-                        .make_error("TypeError", "could not resolve a static module dependency");
+                    let error = target.make_error(kind, message);
                     failure = Some((owner, crate::rooting::Rooted::new(error)));
                 }
                 let (_, error) = failure.as_ref().unwrap();
@@ -2830,20 +2792,29 @@ pub(crate) fn dep_map_key(spec: &str, attr: Option<&str>) -> String {
     }
 }
 
-/// Every module specifier this body imports/re-exports from (with duplicates).
-pub(crate) fn module_dependency_specifiers(body: &[Stmt]) -> Vec<(String, Option<String>)> {
-    let mut out = Vec::new();
-    for stmt in body {
-        match stmt {
-            Stmt::Import(decl) => out.push((decl.source.to_string(), decl.attr_type.clone())),
-            Stmt::ExportNamed {
-                source: Some(src), ..
-            }
-            | Stmt::ExportAll { source: src, .. } => out.push((src.to_string(), None)),
-            _ => {}
+/// ECMA-262 ModuleRequests. A re-export carries its own WithClause,
+/// including for namespace exports. Only import defer can defer a request.
+pub(crate) fn static_request(stmt: &Stmt) -> Option<(&str, &ImportAttributes, bool)> {
+    match stmt {
+        Stmt::Import(decl) => Some((
+            &decl.source,
+            &decl.attributes,
+            !decl.specs.is_empty()
+                && decl
+                    .specs
+                    .iter()
+                    .all(|s| matches!(s, ImportSpec::DeferNamespace(_))),
+        )),
+        Stmt::ExportNamed {
+            source: Some(source),
+            attributes,
+            ..
         }
+        | Stmt::ExportAll {
+            source, attributes, ..
+        } => Some((source, attributes, false)),
+        _ => None,
     }
-    out
 }
 
 /// Reaction for a dynamic import: the module evaluated — resolve the import promise (`args[0]`)
@@ -3083,7 +3054,7 @@ fn build_export_tables(body: &[Stmt], resolved: &HashMap<String, String>) -> Exp
             Stmt::Import(decl) => {
                 // ECMA-262 ParseModule preserves the full ModuleRequest when re-exporting
                 // an imported local. GetImportedModule matches the specifier and attributes.
-                let dep = key_of(&dep_map_key(&decl.source, decl.attr_type.as_deref()));
+                let dep = key_of(&dep_map_key(&decl.source, decl.attributes.module_type()));
                 for spec in &decl.specs {
                     match spec {
                         ImportSpec::Namespace(local) => {
@@ -3127,12 +3098,21 @@ fn build_export_tables(body: &[Stmt], resolved: &HashMap<String, String>) -> Exp
                 };
                 local_exports.insert("default".to_string(), local);
             }
-            Stmt::ExportNamed { specs, source } => {
+            Stmt::ExportNamed {
+                specs,
+                source,
+                attributes,
+            } => {
                 for spec in specs {
                     match source {
                         Some(src) => {
-                            indirect
-                                .insert(spec.exported.clone(), (key_of(src), spec.local.clone()));
+                            indirect.insert(
+                                spec.exported.clone(),
+                                (
+                                    key_of(&dep_map_key(src, attributes.module_type())),
+                                    spec.local.clone(),
+                                ),
+                            );
                         }
                         None => {
                             local_exports.insert(spec.exported.clone(), spec.local.clone());
@@ -3140,11 +3120,18 @@ fn build_export_tables(body: &[Stmt], resolved: &HashMap<String, String>) -> Exp
                     }
                 }
             }
-            Stmt::ExportAll { source, exported } => match exported {
+            Stmt::ExportAll {
+                source,
+                exported,
+                attributes,
+            } => match exported {
                 Some(name) => {
-                    star_as.insert(name.clone(), key_of(source));
+                    star_as.insert(
+                        name.clone(),
+                        key_of(&dep_map_key(source, attributes.module_type())),
+                    );
                 }
-                None => stars.push(key_of(source)),
+                None => stars.push(key_of(&dep_map_key(source, attributes.module_type()))),
             },
             _ => {}
         }

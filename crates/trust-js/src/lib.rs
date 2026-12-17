@@ -580,7 +580,7 @@ struct CompilationHooks {
 /// Parse-only Source Text Module information for host graph algorithms: ECMA-262 ParseModule's
 /// \[\[RequestedModules\]\] and \[\[HasTLA\]\]. A Service Worker's "is async module" check, for one,
 /// inspects the whole graph before any author code runs.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModuleInspection {
     /// Whether the module Contains `await` outside any function (an Await expression, a
     /// for-await head or an `await using` declaration); a nested async function's does not
@@ -589,6 +589,39 @@ pub struct ModuleInspection {
     /// Static imports and re-exports in source order (with duplicates): each specifier and its
     /// `type` import attribute.
     pub requests: Vec<(String, Option<String>)>,
+    /// Index of the first request with unsupported import attribute keys.
+    /// Check this before resolving that specifier, and finish validation
+    /// before fetching any dependencies (HTML HostLoadImportedModule).
+    pub first_unsupported_attribute: Option<usize>,
+}
+
+impl ModuleInspection {
+    fn from_body(body: &[ast::Stmt]) -> Self {
+        let mut result = Self {
+            has_top_level_await: modules::body_has_tla(body),
+            ..Self::default()
+        };
+        for (specifier, attrs, _) in body.iter().filter_map(modules::static_request) {
+            if matches!(attrs, ast::ImportAttributes::Unsupported) {
+                result
+                    .first_unsupported_attribute
+                    .get_or_insert(result.requests.len());
+            }
+            result.requests.push((
+                jstr::to_text(specifier).into_owned(),
+                attrs.module_type().map(str::to_owned),
+            ));
+        }
+        result
+    }
+    #[cfg(feature = "embed")]
+    fn supported_requests(self) -> Vec<(String, Option<String>)> {
+        if self.first_unsupported_attribute.is_some() {
+            Vec::new()
+        } else {
+            self.requests
+        }
+    }
 }
 
 /// Parse the Rust text `src` as a module and report its [`ModuleInspection`], evaluating
@@ -599,13 +632,7 @@ pub fn inspect_module(src: &str) -> Result<ModuleInspection, ParseError> {
         line: error.line,
         at_eof: error.at_eof,
     })?;
-    Ok(ModuleInspection {
-        has_top_level_await: modules::body_has_tla(&body),
-        requests: modules::module_dependency_specifiers(&body)
-            .into_iter()
-            .map(|(specifier, kind)| (jstr::to_text(&specifier).into_owned(), kind))
-            .collect(),
-    })
+    Ok(ModuleInspection::from_body(&body))
 }
 
 #[cfg(test)]
@@ -1141,8 +1168,26 @@ impl Engine {
     /// Only requests of the same load authority and realm share the error.
     pub fn reject_dynamic_module_graph(&mut self, requests: &[u64]) {
         self.interp.activate_gc_heap();
-        self.interp
-            .with_author_entry(|interp| interp.reject_dynamic_module_graph(requests));
+        self.interp.with_author_entry(|interp| {
+            interp.reject_dynamic_module_graph(
+                requests,
+                "TypeError",
+                "could not resolve a static module dependency",
+            )
+        });
+    }
+
+    /// Reject imports joined to an invalid static request list. As in
+    /// InnerModuleLoading, attribute errors are SyntaxErrors in the owner realm.
+    pub fn reject_dynamic_module_attributes(&mut self, requests: &[u64]) {
+        self.interp.activate_gc_heap();
+        self.interp.with_author_entry(|interp| {
+            interp.reject_dynamic_module_graph(
+                requests,
+                "SyntaxError",
+                "unsupported import attribute",
+            )
+        });
     }
 
     /// The base URL of the classic scripts evaluated from now on (HTML: a classic script's base

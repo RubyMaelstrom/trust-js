@@ -153,6 +153,7 @@ pub enum Stmt {
     ExportNamed {
         specs: Vec<ExportSpec>,
         source: Option<Rc<str>>,
+        attributes: ImportAttributes,
     },
     /// `export const/let/var/function/class …` — the inner declaration plus its exported names.
     ExportDecl(P<Stmt>),
@@ -162,6 +163,7 @@ pub enum Stmt {
     ExportAll {
         source: Rc<str>,
         exported: Option<String>,
+        attributes: ImportAttributes,
     },
 }
 
@@ -181,9 +183,29 @@ impl Stmt {
 pub struct ImportDecl {
     pub source: Rc<str>,
     pub specs: Vec<ImportSpec>,
-    /// The `with { type: "..." }` import attribute (json/text/bytes), if present.
-    pub attr_type: Option<String>,
+    pub attributes: ImportAttributes,
 }
+
+/// HostGetSupportedImportAttributes accepts only "type". Unsupported
+/// keys are valid grammar. Preserve the distinction until the graph
+/// loader checks the requests in source order (InnerModuleLoading).
+#[derive(Debug, Clone, Default)]
+pub enum ImportAttributes {
+    #[default]
+    Empty,
+    Type(String),
+    Unsupported,
+}
+
+impl ImportAttributes {
+    pub(crate) fn module_type(&self) -> Option<&str> {
+        match self {
+            Self::Type(kind) => Some(kind),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum ImportSpec {
     /// `import x from "…"`
@@ -1080,7 +1102,14 @@ impl RetainedAst<'_> {
             Stmt::ClassDecl(class) => self.visitor.class(class),
             Stmt::Empty | Stmt::Debugger => {}
             Stmt::Import(import) => self.import(import),
-            Stmt::ExportNamed { specs, source } => {
+            Stmt::ExportNamed {
+                specs,
+                source,
+                attributes,
+            } => {
+                if let ImportAttributes::Type(kind) = attributes {
+                    self.string(kind);
+                }
                 self.vec(specs);
                 for spec in specs {
                     self.string(&spec.local);
@@ -1091,7 +1120,14 @@ impl RetainedAst<'_> {
                 }
             }
             Stmt::ExportDecl(inner) | Stmt::ExportDefault(inner) => self.boxed_stmt(inner),
-            Stmt::ExportAll { source, exported } => {
+            Stmt::ExportAll {
+                source,
+                exported,
+                attributes,
+            } => {
+                if let ImportAttributes::Type(kind) = attributes {
+                    self.string(kind);
+                }
                 self.rc_str(source);
                 if let Some(exported) = exported {
                     self.string(exported);
@@ -1115,7 +1151,7 @@ impl RetainedAst<'_> {
                 }
             }
         }
-        if let Some(attr_type) = &import.attr_type {
+        if let ImportAttributes::Type(attr_type) = &import.attributes {
             self.string(attr_type);
         }
     }

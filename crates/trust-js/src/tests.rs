@@ -28664,6 +28664,78 @@ fn host_synthetic_module_shares_the_default_export_and_propagates_exceptions() {
 }
 
 #[test]
+fn module_attributes_validate_every_request_before_loading() {
+    for invalid in [
+        "import 'x' with { unknown:'v', type:'json' };",
+        "export * from 'x' with { '': 'v' };",
+        "export { default } from 'x' with { type:'json', Type:'x' };",
+    ] {
+        let mut engine = Engine::new();
+        let result = engine
+            .eval_module_attrs(&format!("import 'ok'; {invalid}"), "/main.js", |_, _, _| {
+                panic!("an invalid request list must not start any fetch")
+            })
+            .unwrap();
+        assert!(
+            matches!(result,Completion::Throw{ref name,..} if name=="SyntaxError"),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn module_attributes_are_retained_on_named_and_namespace_reexports() {
+    let mut engine = Engine::new();
+    let result = engine
+        .eval_module_attrs(
+            r#"import { data, ns, text } from "/exports.js";
+           globalThis.result = [data.n, ns.default === data, text].join("|");"#,
+            "/main.js",
+            |s, _, kind| {
+                let body = match (s, kind) {
+                    ("/exports.js", None) => {
+                        r#"export {default as data} from "/data" with {type:"json"};
+                  export * as ns from "/data" with {"type":"json"};
+                  export {default as text} from "/data" with {type:"text"};"#
+                    }
+                    ("/data", Some("json")) => r#"{"n":6}"#,
+                    ("/data", Some("text")) => "hello",
+                    _ => return None,
+                };
+                Some((s.to_string(), body.to_string()))
+            },
+        )
+        .unwrap();
+    if let Completion::Throw { name, message } = result {
+        panic!("{name}: {message}");
+    }
+    assert_eq!(run_in(&mut engine, "result"), "6|true|hello");
+}
+
+#[cfg(feature = "embed")]
+#[test]
+fn dynamic_import_attributes_read_all_entries_before_rejecting() {
+    let mut engine = Engine::new();
+    let result=engine.eval_module_attrs(
+        r#"globalThis.answer=[];
+           const opt = {get x(){answer.push("x");return 1}, get type(){answer.push("t");throw "late"}};
+           for (const attrs of [opt,new Proxy(opt,{}),{extra:"abc"},Object.create({extra:"hello"})]){
+             import("/d", {with:attrs}).then(m=>answer.push(m.default), e=>answer.push(e.name||e));
+           }"#,
+        "/main.js",
+        |s,_,_|Some((s.to_string(),"export default 45;".into()))).unwrap();
+    if let Completion::Throw { name, message } = result {
+        panic!("{name}: {message}");
+    }
+    engine.run_microtasks();
+    assert_eq!(run_in(&mut engine, "answer.slice(0,4).join('')"), "xtxt");
+    assert_eq!(
+        run_in(&mut engine, "answer.slice(4).sort().join('|')"),
+        "45|TypeError|late|late"
+    );
+}
+
+#[test]
 fn module_type_does_not_alias_a_javascript_url_fragment() {
     // HTML #module-map: (URL, module type) is a tuple. The URL of
     // another module can contain a fragment spelling the type name.

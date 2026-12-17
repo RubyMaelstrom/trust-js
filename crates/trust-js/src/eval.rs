@@ -2802,7 +2802,23 @@ impl Interp {
         // EnumerableOwnProperties(with, key+value): own string keys in order (through a proxy's
         // ownKeys/getOwnPropertyDescriptor traps), re-checking each descriptor before its Get;
         // every attribute value must be a string.
+        // EvaluateImportCall validates only *after* EnumerableOwnProperties.
+        // Read every entry (and propagate any thrown getter) even once a
+        // value or key is known to be invalid. No JS values need to be held.
         let mut ty = None;
+        let mut non_string = false;
+        let mut unsupported = false;
+        let mut entry = |key: &str, value: Value| {
+            if let ValueView::Str(text) = value.view() {
+                if key == "type" {
+                    ty = Some(text.to_string());
+                } else {
+                    unsupported = true;
+                }
+            } else {
+                non_string = true;
+            }
+        };
         if let Some((t, h)) = crate::builtins::proxy_pair(&with) {
             let keys = crate::builtins::proxy_own_keys(self, &t, &h).map_err(Abrupt::Throw)?;
             for k in keys {
@@ -2816,42 +2832,36 @@ impl Interp {
                 if !enumerable {
                     continue;
                 }
-                let v = self.get_member_key(&with, &pk)?;
-                let ValueView::Str(sv) = (v).view() else {
-                    return Err(self.throw("TypeError", "import attribute values must be strings"));
-                };
-                if pk == "type" {
-                    ty = Some(sv.to_string());
+                entry(&pk, self.get_member_key(&with, &pk)?);
+            }
+        } else {
+            let object = with.as_obj().unwrap();
+            let keys =
+                crate::builtins::ordinary_own_keys_ordered(self, &object).map_err(Abrupt::Throw)?;
+            for k in keys {
+                if Self::is_sym_key(&k) {
+                    continue;
                 }
+                let enumerable = self
+                    .host_platform_enumerable(&object, &k)?
+                    .unwrap_or_else(|| {
+                        object
+                            .borrow()
+                            .props
+                            .get(&k)
+                            .is_some_and(|property| property.enumerable())
+                    });
+                if !enumerable {
+                    continue;
+                }
+                entry(&k, self.get_member_key(&with, &k)?);
             }
-            return Ok(ty);
         }
-        let object = with.as_obj().unwrap();
-        let keys =
-            crate::builtins::ordinary_own_keys_ordered(self, &object).map_err(Abrupt::Throw)?;
-        for k in keys {
-            if Self::is_sym_key(&k) {
-                continue;
-            }
-            let enumerable = self
-                .host_platform_enumerable(&object, &k)?
-                .unwrap_or_else(|| {
-                    object
-                        .borrow()
-                        .props
-                        .get(&k)
-                        .is_some_and(|property| property.enumerable())
-                });
-            if !enumerable {
-                continue;
-            }
-            let v = self.get_member_key(&with, &k)?;
-            let ValueView::Str(sv) = (v).view() else {
-                return Err(self.throw("TypeError", "import attribute values must be strings"));
-            };
-            if &*k == "type" {
-                ty = Some(sv.to_string());
-            }
+        if non_string {
+            return Err(self.throw("TypeError", "import attribute values must be strings"));
+        }
+        if unsupported {
+            return Err(self.throw("TypeError", "unsupported import attribute"));
         }
         Ok(ty)
     }

@@ -2221,7 +2221,7 @@ impl<'s> Ctx<'s> {
         base: &str,
         src: &str,
     ) -> Vec<(String, Option<String>)> {
-        self.it().prepare_module_requests(key, base, src, 0)
+        self.prepare_module_requests_at(key, base, src, 0)
     }
 
     /// Prepare the module at a zero-based line offset in the enclosing
@@ -2233,7 +2233,19 @@ impl<'s> Ctx<'s> {
         src: &str,
         line: u32,
     ) -> Vec<(String, Option<String>)> {
-        self.it().prepare_module_requests(key, base, src, line)
+        self.prepare_module_inspection_at(key, base, src, line)
+            .supported_requests()
+    }
+    /// Prepare an inline or fetched script and expose the ordered list for
+    /// validation, including the position of unsupported attribute keys.
+    pub fn prepare_module_inspection_at(
+        &mut self,
+        key: &str,
+        base: &str,
+        src: &str,
+        line: u32,
+    ) -> crate::ModuleInspection {
+        self.it().prepare_module_inspection(key, base, src, line)
     }
 
     /// The innermost author source and one-based line and UTF-16 column.

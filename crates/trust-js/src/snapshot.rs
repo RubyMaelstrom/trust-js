@@ -43,7 +43,7 @@ use crate::token::{KEYWORDS, PUNCTUATORS};
 
 const MAGIC: u32 = 0x4c_53_4e_31; // "LSN1"
 /// Bump on any AST or format change. A mismatch makes `decode` fail → caller re-parses.
-const VERSION: u32 = 7;
+const VERSION: u32 = 8;
 /// Snapshots are an optimization for trusted build-time glue, but the public embedding API can be
 /// handed arbitrary bytes. Keep corrupt data from turning its length fields into unbounded work.
 const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
@@ -589,6 +589,25 @@ fn dec_opt_expr(r: &mut Reader) -> R<Option<Expr>> {
     })
 }
 
+fn enc_import_attributes(w: &mut Writer, attrs: &ImportAttributes) {
+    match attrs {
+        ImportAttributes::Empty => w.u8(0),
+        ImportAttributes::Type(kind) => {
+            w.u8(1);
+            w.str(kind);
+        }
+        ImportAttributes::Unsupported => w.u8(2),
+    }
+}
+fn dec_import_attributes(r: &mut Reader) -> R<ImportAttributes> {
+    Ok(match r.u8()? {
+        0 => ImportAttributes::Empty,
+        1 => ImportAttributes::Type(r.str()?),
+        2 => ImportAttributes::Unsupported,
+        tag => return Err(format!("snapshot: bad ImportAttributes tag {tag}")),
+    })
+}
+
 fn enc_opt_str(w: &mut Writer, o: &Option<String>) {
     match o {
         Some(s) => {
@@ -790,9 +809,13 @@ fn enc_stmt_inner(w: &mut Writer, s: &Stmt) {
             for s in &d.specs {
                 enc_importspec(w, s);
             }
-            enc_opt_str(w, &d.attr_type);
+            enc_import_attributes(w, &d.attributes);
         }
-        Stmt::ExportNamed { specs, source } => {
+        Stmt::ExportNamed {
+            specs,
+            source,
+            attributes,
+        } => {
             w.u8(21);
             w.uv(specs.len() as u64);
             for s in specs {
@@ -800,6 +823,7 @@ fn enc_stmt_inner(w: &mut Writer, s: &Stmt) {
                 w.str(&s.exported);
             }
             enc_opt_rcstr(w, source);
+            enc_import_attributes(w, attributes);
         }
         Stmt::ExportDecl(s) => {
             w.u8(22);
@@ -809,10 +833,15 @@ fn enc_stmt_inner(w: &mut Writer, s: &Stmt) {
             w.u8(23);
             enc_stmt(w, s);
         }
-        Stmt::ExportAll { source, exported } => {
+        Stmt::ExportAll {
+            source,
+            exported,
+            attributes,
+        } => {
             w.u8(24);
             w.str(source);
             enc_opt_str(w, exported);
+            enc_import_attributes(w, attributes);
         }
     }
 }
@@ -953,7 +982,7 @@ fn dec_stmt_inner(r: &mut Reader) -> R<Stmt> {
             Stmt::Import(ImportDecl {
                 source,
                 specs,
-                attr_type: dec_opt_str(r)?,
+                attributes: dec_import_attributes(r)?,
             })
         }
         21 => {
@@ -967,6 +996,7 @@ fn dec_stmt_inner(r: &mut Reader) -> R<Stmt> {
             Stmt::ExportNamed {
                 specs,
                 source: dec_opt_rcstr(r)?,
+                attributes: dec_import_attributes(r)?,
             }
         }
         22 => Stmt::ExportDecl(dec_boxed_stmt(r)?),
@@ -974,6 +1004,7 @@ fn dec_stmt_inner(r: &mut Reader) -> R<Stmt> {
         24 => Stmt::ExportAll {
             source: r.rcstr()?,
             exported: dec_opt_str(r)?,
+            attributes: dec_import_attributes(r)?,
         },
         t => return Err(format!("snapshot: bad Stmt tag {t}")),
     })

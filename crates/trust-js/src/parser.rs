@@ -278,7 +278,7 @@ fn validate_module(body: &[Stmt]) -> Result<(), ParseError> {
             Stmt::ExportAll {
                 exported: Some(n), ..
             } => exported.push(n.clone()),
-            Stmt::ExportNamed { specs, source } => {
+            Stmt::ExportNamed { specs, source, .. } => {
                 for s in specs {
                     exported.push(s.exported.clone());
                     if source.is_none() {
@@ -1846,7 +1846,7 @@ impl Parser {
             self.err(format!("expected '{w}'"))
         }
     }
-    fn parse_module_specifier(&mut self) -> Result<(Rc<str>, Option<String>), ParseError> {
+    fn parse_module_specifier(&mut self) -> Result<(Rc<str>, ImportAttributes), ParseError> {
         let spec = match self.cur().clone() {
             Tok::Str(s) => {
                 self.advance();
@@ -1854,27 +1854,27 @@ impl Parser {
             }
             _ => return self.err("expected a module specifier string"),
         };
-        let attr_type = self.parse_import_attributes()?;
-        Ok((spec, attr_type))
+        let attributes = self.parse_import_attributes()?;
+        Ok((spec, attributes))
     }
     /// Parse (and validate) an optional import-attributes clause: `with { key: "value", … }` (or the
     /// legacy `assert { … }`). The attribute values must be string literals and the keys must be
     /// unique — a duplicate key is an early SyntaxError.
-    fn parse_import_attributes(&mut self) -> Result<Option<String>, ParseError> {
+    fn parse_import_attributes(&mut self) -> Result<ImportAttributes, ParseError> {
         if !self.is_kw("with") && !self.is_ident_word("assert") {
-            return Ok(None);
+            return Ok(ImportAttributes::Empty);
         }
         // The legacy `assert { … }` clause has [no LineTerminator here] before `assert` — a
         // next-line `assert.sameValue(...)` statement is not an attributes clause.
         if self.is_ident_word("assert")
             && (self.nl_before() || !matches!(self.peek_kind(1), Tok::Punct("{")))
         {
-            return Ok(None);
+            return Ok(ImportAttributes::Empty);
         }
         self.advance(); // 'with' / 'assert'
         self.expect_punct("{")?;
         let mut keys: Vec<String> = Vec::new();
-        let mut attr_type = None;
+        let mut attributes = ImportAttributes::Empty;
         while !self.is_punct("}") {
             let key = match self.cur().clone() {
                 Tok::Str(s) => {
@@ -1890,8 +1890,10 @@ impl Parser {
             self.expect_punct(":")?;
             match self.cur().clone() {
                 Tok::Str(v) => {
-                    if key == "type" {
-                        attr_type = Some(v.clone());
+                    if key != "type" {
+                        attributes = ImportAttributes::Unsupported;
+                    } else if !matches!(attributes, ImportAttributes::Unsupported) {
+                        attributes = ImportAttributes::Type(v);
                     }
                     self.advance();
                 }
@@ -1902,7 +1904,7 @@ impl Parser {
             }
         }
         self.expect_punct("}")?;
-        Ok(attr_type)
+        Ok(attributes)
     }
 
     /// Parse the `( specifier [, options] )` of a dynamic-import call (any phase). The optional
@@ -1925,12 +1927,12 @@ impl Parser {
         if let Tok::Str(s) = self.cur().clone() {
             self.advance();
             let source = Rc::from(s.as_str());
-            let attr_type = self.parse_import_attributes()?;
+            let attributes = self.parse_import_attributes()?;
             self.consume_semicolon()?;
             return Ok(Stmt::Import(ImportDecl {
                 source,
                 specs: Vec::new(),
-                attr_type,
+                attributes,
             }));
         }
         let mut specs = Vec::new();
@@ -1946,12 +1948,12 @@ impl Parser {
             self.advance(); // source
             let local = self.parse_binding_ident_name()?;
             self.expect_keyword_word("from")?;
-            let (source, attr_type) = self.parse_module_specifier()?;
+            let (source, attributes) = self.parse_module_specifier()?;
             self.consume_semicolon()?;
             return Ok(Stmt::Import(ImportDecl {
                 source,
                 specs: vec![ImportSpec::Source(local)],
-                attr_type,
+                attributes,
             }));
         }
         // `import defer * as ns from "spec"` — a deferred namespace import.
@@ -1964,12 +1966,12 @@ impl Parser {
             self.expect_keyword_word("as")?;
             specs.push(ImportSpec::DeferNamespace(self.parse_binding_ident_name()?));
             self.expect_keyword_word("from")?;
-            let (source, attr_type) = self.parse_module_specifier()?;
+            let (source, attributes) = self.parse_module_specifier()?;
             self.consume_semicolon()?;
             return Ok(Stmt::Import(ImportDecl {
                 source,
                 specs,
-                attr_type,
+                attributes,
             }));
         }
         // Default binding.
@@ -2015,12 +2017,12 @@ impl Parser {
         }
         let _ = need_from;
         self.expect_keyword_word("from")?;
-        let (source, attr_type) = self.parse_module_specifier()?;
+        let (source, attributes) = self.parse_module_specifier()?;
         self.consume_semicolon()?;
         Ok(Stmt::Import(ImportDecl {
             source,
             specs,
-            attr_type,
+            attributes,
         }))
     }
 
@@ -2061,9 +2063,13 @@ impl Parser {
                 None
             };
             self.expect_keyword_word("from")?;
-            let (source, _attr) = self.parse_module_specifier()?;
+            let (source, attributes) = self.parse_module_specifier()?;
             self.consume_semicolon()?;
-            return Ok(Stmt::ExportAll { source, exported });
+            return Ok(Stmt::ExportAll {
+                source,
+                exported,
+                attributes,
+            });
         }
         // export { a, b as c } [from "spec"]
         if self.is_punct("{") {
@@ -2094,14 +2100,15 @@ impl Parser {
                 }
             }
             self.expect_punct("}")?;
-            let source = if self.is_ident_word("from") {
+            let (source, attributes) = if self.is_ident_word("from") {
                 if self.cur_escaped() {
                     return self.err("'from' must not contain escape sequences");
                 }
                 self.advance();
-                Some(self.parse_module_specifier()?.0)
+                let (source, attributes) = self.parse_module_specifier()?;
+                (Some(source), attributes)
             } else {
-                None
+                (None, ImportAttributes::Empty)
             };
             if source.is_none() {
                 if let Some(name) = string_locals.first() {
@@ -2111,7 +2118,11 @@ impl Parser {
                 }
             }
             self.consume_semicolon()?;
-            return Ok(Stmt::ExportNamed { specs, source });
+            return Ok(Stmt::ExportNamed {
+                specs,
+                source,
+                attributes,
+            });
         }
         // export const/let/var/function/class …
         let decl = self.parse_stmt()?;
