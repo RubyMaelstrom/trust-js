@@ -868,17 +868,22 @@ impl JsonStr {
 /// ParseJSON (ECMA-262 #sec-ParseJSON) of `text` in the engine's string representation: the value
 /// of a JSON module (ParseJSONModule), which must not depend on the author-replaceable
 /// `JSON.parse`. Invalid JSON is a SyntaxError.
-pub(crate) fn parse_json(i: &mut Interp, text: &str) -> Result<Value, Value> {
+/// On failure the parser position is an index in the engine string's
+/// characters. The loader can locate the error without retaining the input.
+pub(crate) fn parse_json(i: &mut Interp, text: &str) -> Result<Value, (Value, usize)> {
     let chars = (!text.is_ascii()).then(|| text.chars().collect::<Vec<_>>());
     let input = match chars.as_deref() {
         Some(chars) => JsonInput::Chars(chars),
         None => JsonInput::Bytes(text.as_bytes()),
     };
     let mut pos = 0;
-    let value = json_parse_value(i, input, &mut pos)?;
+    let value = json_parse_value(i, input, &mut pos).map_err(|error| (error, pos))?;
     json_skip_ws(input, &mut pos);
     if pos != input.len() {
-        return Err(i.make_error("SyntaxError", "Unexpected non-whitespace after JSON"));
+        return Err((
+            i.make_error("SyntaxError", "Unexpected non-whitespace after JSON"),
+            pos,
+        ));
     }
     Ok(value)
 }

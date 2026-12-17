@@ -2622,6 +2622,39 @@ mod module_host_context_tests {
     }
 
     #[test]
+    fn json_module_errors_point_to_the_redirect_target_and_reuse_the_parse_error() {
+        let mut engine = Engine::new();
+        engine.set_import_meta_resolver(|_, _, _| Box::new(|_| None));
+        engine.set_fetched_module_loader(|_, _, kind| {
+            assert_eq!(kind, Some("json"));
+            Some(crate::FetchedModule {
+                request_url: "https://test.invalid/entry.json".into(),
+                response_url: Some("https://test.invalid/final.json".into()),
+                source: "[\r\n\"😀\", ?]".into(),
+            })
+        });
+        engine.scope(|cx| {
+            let src = "import v from './entry.json' with {type:'json'};";
+            let Err(embed::EvalError::Throw(first)) =
+                cx.eval_module_script_interruptible(src, "https://test.invalid/one", None)
+            else {
+                panic!("expected JSON syntax error")
+            };
+            let frames = cx.error_stack_frames(&first).unwrap();
+            assert!(
+                frames.contains("https://test.invalid/final.json:2:7"),
+                "{frames}"
+            );
+            let Err(embed::EvalError::Throw(second)) =
+                cx.eval_module_script_interruptible(src, "https://test.invalid/two", None)
+            else {
+                panic!("expected JSON syntax error")
+            };
+            assert!(cx.values_strict_equal(&first, &second));
+        });
+    }
+
+    #[test]
     fn import_meta_resolver_binds_response_url_and_settings_before_coercion() {
         use std::{cell::Cell, rc::Rc};
         let mut engine = Engine::new();

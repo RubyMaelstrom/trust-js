@@ -514,6 +514,29 @@ pub struct SourceOrigin<'a> {
 }
 
 impl<'a> SourceOrigin<'a> {
+    /// Position of a parser cursor in engine text. Line terminators
+    /// follow line_starts, and column numbers count UTF-16 code units.
+    pub(crate) fn at_character(url: &'a str, text: &str, offset: usize) -> Self {
+        let mut origin = Self::new(url);
+        let mut after_cr = false;
+        let mut start = 0;
+        let mut end = 0;
+        for (at, ch) in text.char_indices().take(offset) {
+            end = at + ch.len_utf8();
+            if matches!(ch, '\r' | '\n' | '\u{2028}' | '\u{2029}') {
+                if !(ch == '\n' && after_cr) {
+                    origin.line = origin.line.saturating_add(1);
+                }
+                start = end;
+            }
+            after_cr = ch == '\r';
+        }
+        origin.column = crate::jstr::unit_len(&text[start..end])
+            .try_into()
+            .unwrap_or(u32::MAX);
+        origin
+    }
+
     /// Text that starts at the beginning of the resource named by `url`.
     pub fn new(url: &'a str) -> Self {
         SourceOrigin {
@@ -1267,8 +1290,15 @@ impl Interp {
         origin: &SourceOrigin<'_>,
     ) -> Value {
         let error = self.make_error(kind, message);
+        self.place_parse_error(error, origin);
+        error
+    }
+
+    pub(crate) fn place_parse_error(&self, error: Value, origin: &SourceOrigin<'_>) {
         if let Some(limit) = self.stack_trace_limit().filter(|limit| *limit > 0) {
-            let object = error.as_obj().expect("new Error");
+            let Some(object) = error.as_obj() else {
+                return;
+            };
             if let ObjectKind::Error(Some(trace)) = &mut object.borrow_mut().kind {
                 trace.frames.truncate(limit - 1);
                 trace.frames.insert(
@@ -1290,7 +1320,6 @@ impl Interp {
                 trace.settle_charge();
             };
         }
-        error
     }
 
     /// Capture the current execution contexts, innermost first, for a new error. None when

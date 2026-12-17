@@ -806,7 +806,7 @@ impl Interp {
             Some(ModuleSource::Synthetic(contents)) => (
                 String::new(),
                 None,
-                Some(self.synthetic_default_export(contents)?),
+                Some(self.synthetic_default_export(key, contents)?),
             ),
             None => return Err(self.throw("TypeError", format!("module not found: {key}"))),
         };
@@ -2852,7 +2852,10 @@ pub(crate) enum SyntheticContents {
     #[cfg(feature = "embed")]
     Host(crate::embed::NativeFn, String),
     /// `json`: JSON text, parsed by ParseJSONModule.
-    Json(String),
+    Json {
+        text: String,
+        response_url: Option<String>,
+    },
     /// `text`: exported as a String.
     Text(String),
     /// `bytes`: the file decoded latin-1 style (one char per byte) by the host.
@@ -2869,7 +2872,7 @@ impl Interp {
             ..
         } = loaded;
         ModuleSource::Synthetic(match attr_type {
-            Some("json") => SyntheticContents::Json(text),
+            Some("json") => SyntheticContents::Json { text, response_url },
             Some("text") => SyntheticContents::Text(text),
             Some("bytes") => SyntheticContents::Bytes(text),
             #[cfg(feature = "embed")]
@@ -2890,7 +2893,11 @@ impl Interp {
     /// The default export of a synthetic module, made from the current Realm's intrinsics
     /// without running author code (ECMA-262 CreateDefaultExportSyntheticModule): a page that
     /// replaces `JSON.parse` or `Uint8Array` cannot change what a JSON or bytes import produces.
-    fn synthetic_default_export(&mut self, contents: SyntheticContents) -> Result<Value, Abrupt> {
+    fn synthetic_default_export(
+        &mut self,
+        key: &str,
+        contents: SyntheticContents,
+    ) -> Result<Value, Abrupt> {
         match contents {
             #[cfg(feature = "embed")]
             SyntheticContents::Host(factory, text) => {
@@ -2901,9 +2908,43 @@ impl Interp {
                 .map_err(Abrupt::Throw)
             }
             // ParseJSONModule: ParseJSON of the source text, which is host text.
-            SyntheticContents::Json(text) => {
-                crate::builtins::parse_json(self, &crate::jstr::from_text(&text))
-                    .map_err(Abrupt::Throw)
+            SyntheticContents::Json { text, response_url } => {
+                // HTML #creating-a-json-module-script and #extract-error.
+                // Report the fetched file, including the final redirect, and
+                // share its parse error with other importers of this record.
+                let url = response_url
+                    .as_deref()
+                    .unwrap_or_else(|| module_map_url(key));
+                if let Some(prepared @ PreparedModule::Error { error, .. }) =
+                    self.prepared_modules.get(key)
+                {
+                    if prepared.matches(&text, Some(url)) {
+                        return Err(Abrupt::Throw(*error));
+                    }
+                }
+                let input = crate::jstr::from_text(&text);
+                match crate::builtins::parse_json(self, &input) {
+                    Ok(value) => Ok(value),
+                    Err((error, offset)) => {
+                        let origin =
+                            crate::stack_trace::SourceOrigin::at_character(url, &input, offset);
+                        self.place_parse_error(error, &origin);
+                        #[cfg(feature = "embed")]
+                        if self.host::<ImportMetaHook>().is_some()
+                            && self.room_for_preparation(text.len())
+                        {
+                            self.prepared_modules.insert(
+                                key.to_owned(),
+                                PreparedModule::Error {
+                                    text,
+                                    response_url: url.to_owned(),
+                                    error,
+                                },
+                            );
+                        }
+                        Err(Abrupt::Throw(error))
+                    }
+                }
             }
             SyntheticContents::Text(text) => Ok(Value::from_string(text)),
             SyntheticContents::Bytes(text) => {
