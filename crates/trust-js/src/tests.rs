@@ -28418,7 +28418,7 @@ fn import_text_modules() {
     // A text module default-exports the file contents verbatim (CreateTextModule): no parsing,
     // no execution — importing a .js file as text must NOT run it. The namespace has exactly
     // `default`, and a dynamic import with the same attribute resolves to the same record
-    // (keyed `path#text`, distinct from any ordinary module of the file).
+    // (keyed separately from any ordinary module of the file).
     let mut files: std::collections::HashMap<String, String> = Default::default();
     files.insert("/note.txt".into(), "hello text\nline 2 \u{e9}".into());
     files.insert(
@@ -28612,6 +28612,76 @@ fn import_json_modules() {
     assert_eq!(read(&mut e, "globalThis.__ns"), "default:true");
     assert_eq!(read(&mut e, "globalThis.__dyn_same"), "true");
     assert_eq!(read(&mut e, "globalThis.__bad"), "SyntaxError");
+}
+
+#[cfg(feature = "embed")]
+#[test]
+fn host_synthetic_module_shares_the_default_export_and_propagates_exceptions() {
+    use crate::embed::{Ctx, Value};
+    let mut engine = Engine::new();
+    engine.set_synthetic_module_factory("sheet", |ctx: &mut Ctx<'_>, _, args| {
+        if ctx.coerce_usv_string(&args[0])? == "invalid" {
+            return Err(ctx.string("rejected sheet".to_owned()));
+        }
+        let result = ctx.new_object_with_proto(&Value::Null);
+        ctx.member_set(&result, "text", args[0])?;
+        Ok(result)
+    });
+    let completion = engine
+        .eval_module_attrs(
+            r#"
+       import first from "/sheet" with {type:"sheet"};
+       import * as ns from "/sheet" with {type:"sheet"};
+       import js from "/sheet";
+       globalThis.result=[first===ns.default,first.text,js,Object.keys(ns).join()];
+       import("/sheet",{with:{type:"sheet"}}).then(n=>result.push(n.default===first));
+       import("/invalid",{with:{type:"sheet"}}).catch(reason=>result.push(String(reason)));
+    "#,
+            "/main.js",
+            |name, _, ty| {
+                let text = match (name, ty) {
+                    ("/sheet", Some("sheet")) => "div { color: green }",
+                    ("/sheet", None) => "export default 42;",
+                    ("/invalid", Some("sheet")) => "invalid",
+                    _ => return None,
+                };
+                Some((name.to_owned(), text.to_owned()))
+            },
+        )
+        .unwrap();
+    if let Completion::Throw { name, message } = completion {
+        panic!("{name}: {message}");
+    }
+    engine.run_microtasks();
+    assert_eq!(
+        run_in(&mut engine, "result.slice(0,4).join('|')"),
+        "true|div { color: green }|42|default"
+    );
+    assert_eq!(
+        run_in(&mut engine, "result.slice(4).sort().join('|')"),
+        "rejected sheet|true"
+    );
+}
+
+#[test]
+fn module_type_does_not_alias_a_javascript_url_fragment() {
+    // HTML #module-map: (URL, module type) is a tuple. The URL of
+    // another module can contain a fragment spelling the type name.
+    let mut engine = Engine::new();
+    let result=engine.eval_module_attrs(
+        "import j from '/item' with { type:'json' }; import js from '/item#json'; globalThis.result=j.kind+'|'+js.kind;",
+        "/main.js",|spec,_,kind|{
+            let src=match (spec,kind){
+                ("/item",Some("json"))=>r#"{"kind":"json"}"#,
+                ("/item#json",None)=>"export default {kind:'javascript'}",
+                _=>return None,
+            };
+            Some((spec.to_string(),src.to_string()))
+        }).unwrap();
+    if let Completion::Throw { name, message } = result {
+        panic!("{name}: {message}");
+    }
+    assert_eq!(run_in(&mut engine, "globalThis.result"), "json|javascript");
 }
 
 #[test]

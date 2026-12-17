@@ -990,6 +990,30 @@ impl Engine {
         self.interp.module_loader = Some(std::rc::Rc::new(loader));
     }
 
+    /// Supply the default export of a host-defined synthetic module
+    /// (ECMA-262 CreateDefaultExportSyntheticModule). The factory is
+    /// called in the importing Realm, with the decoded source as its
+    /// single argument, once per new module record. Only a function
+    /// pointer is retained, never a host JavaScript value. Built-in
+    /// JSON, text and bytes modules keep their intrinsic factories.
+    #[cfg(feature = "embed")]
+    pub fn set_synthetic_module_factory(
+        &mut self,
+        module_type: &'static str,
+        factory: embed::NativeFn,
+    ) {
+        use crate::modules::SyntheticFactories;
+        let state = self.op_state();
+        if let Some(factories) = state.get_mut::<SyntheticFactories>() {
+            factories.0.insert(module_type, factory);
+        } else {
+            state.put(SyntheticFactories(std::collections::HashMap::from([(
+                module_type,
+                factory,
+            )])));
+        }
+    }
+
     /// HTML HostGetCodeForEval and HostEnsureCanCompileStrings. For
     /// objects, get_code receives the original argument and returns either
     /// its branded code string or undefined. The check receives the source,

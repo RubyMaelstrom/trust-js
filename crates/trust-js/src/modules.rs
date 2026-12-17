@@ -43,6 +43,11 @@ impl From<(String, String)> for FetchedModule {
 
 pub(crate) type ModuleLoader = dyn Fn(&str, &str, Option<&str>) -> Option<FetchedModule>;
 
+#[cfg(feature = "embed")]
+pub(crate) struct SyntheticFactories(
+    pub std::collections::HashMap<&'static str, crate::embed::NativeFn>,
+);
+
 /// Native metadata captured when creating a Script or Module Record.
 /// Only thread-safe native data can be retained here. No JavaScript handles.
 #[cfg(feature = "embed")]
@@ -161,12 +166,24 @@ fn module_meta_url(key: &str) -> String {
 }
 
 pub(crate) fn module_map_url(key: &str) -> &str {
-    let Some(encoded) = key.strip_prefix(MODULE_CONTEXT_SEPARATOR) else {
-        return key;
-    };
-    encoded
-        .split_once(MODULE_CONTEXT_SEPARATOR)
-        .map_or(key, |(_, url)| url)
+    let url = key
+        .strip_prefix(MODULE_CONTEXT_SEPARATOR)
+        .and_then(|encoded| encoded.split_once(MODULE_CONTEXT_SEPARATOR))
+        .map_or(key, |(_, url)| url);
+    url.split_once(MODULE_CONTEXT_SEPARATOR)
+        .map_or(url, |(url, _)| url)
+}
+
+/// HTML #module-map uses the request URL *and* type. A fragment is
+/// part of the URL. A NUL is never present in a serialized URL or
+/// filesystem path. Append it after the context-qualified URL so
+/// delegated loads retain their complete authority prefix.
+fn typed_module_key(mut canon: String, attr_type: Option<&str>) -> String {
+    if let Some(kind) = attr_type {
+        canon.push(MODULE_CONTEXT_SEPARATOR);
+        canon.push_str(kind);
+    }
+    canon
 }
 
 /// How a module-namespace property reads its current value.
@@ -915,10 +932,7 @@ impl Interp {
             let (canon, dsrc) = self.fetch_module(&spec, referrer, attr_type.as_deref())?;
             // A `with { type: ... }` dependency is a synthetic module (JSON/text/bytes) — keyed
             // separately from any ordinary module of the same file.
-            let canon = match attr_type.as_deref() {
-                Some(t @ ("json" | "text" | "bytes")) => format!("{canon}#{t}"),
-                _ => canon,
-            };
+            let canon = typed_module_key(canon, attr_type.as_deref());
             resolved.insert(map_key, canon.clone());
             if !dep_keys.contains(&canon) {
                 dep_keys.push(canon.clone());
@@ -1123,7 +1137,7 @@ impl Interp {
         match loaded {
             Some(loaded) => Ok((
                 authority_module_key(self.realm_id, authority, &loaded.request_url),
-                typed_module_source(loaded, attr_type),
+                self.typed_module_source(loaded, attr_type),
             )),
             None => Err(self.throw(
                 "TypeError",
@@ -2551,10 +2565,7 @@ impl Interp {
         let result = (|| {
             let scoped_referrer = authority_module_key(self.realm_id, authority, referrer);
             let (canon, src) = self.fetch_module(specifier, &scoped_referrer, attr_type)?;
-            let canon = match attr_type {
-                Some(t @ ("json" | "text" | "bytes")) => format!("{canon}#{t}"),
-                _ => canon,
-            };
+            let canon = typed_module_key(canon, attr_type);
             self.load_requested_modules(&canon, Some(src))?;
             self.link_module(&canon)?;
             Ok(canon)
@@ -2645,17 +2656,14 @@ impl Interp {
                 Some(loaded) => {
                     let canon =
                         authority_module_key(self.realm_id, pending.authority, &loaded.request_url);
-                    let canon = match pending.attr_type.as_deref() {
-                        Some(t @ ("json" | "text" | "bytes")) => format!("{canon}#{t}"),
-                        _ => canon,
-                    };
+                    let canon = typed_module_key(canon, pending.attr_type.as_deref());
                     // A concurrent import can share this response. Only
                     // the first registration needs the actual source bytes.
                     let registered = if self.module_recs.contains_key(&canon) {
                         Ok(())
                     } else {
-                        let source =
-                            typed_module_source(loaded.into_owned(), pending.attr_type.as_deref());
+                        let source = self
+                            .typed_module_source(loaded.into_owned(), pending.attr_type.as_deref());
                         self.load_requested_modules(&canon, Some(source))
                     };
                     registered
@@ -2817,7 +2825,7 @@ fn same_binding(a: &Resolution, b: &Resolution) -> bool {
 /// ways in one module resolves to two distinct records. NUL never appears in real specifiers.
 pub(crate) fn dep_map_key(spec: &str, attr: Option<&str>) -> String {
     match attr {
-        Some(t @ ("json" | "text" | "bytes")) => format!("{spec}\u{0000}{t}"),
+        Some(t) => format!("{spec}\u{0000}{t}"),
         _ => spec.to_string(),
     }
 }
@@ -2870,6 +2878,8 @@ pub(crate) enum ModuleSource {
 
 /// The loaded contents of a synthetic module, by its `type` attribute.
 pub(crate) enum SyntheticContents {
+    #[cfg(feature = "embed")]
+    Host(crate::embed::NativeFn, String),
     /// `json`: JSON text, parsed by ParseJSONModule.
     Json(String),
     /// `text`: exported as a String.
@@ -2878,28 +2888,47 @@ pub(crate) enum SyntheticContents {
     Bytes(String),
 }
 
-/// The module a `with { type: ... }` import loads from `text`: a synthetic JSON, text or bytes
-/// module, or ordinary source text for an unknown type.
-fn typed_module_source(loaded: FetchedModule, attr_type: Option<&str>) -> ModuleSource {
-    let FetchedModule {
-        source: text,
-        response_url,
-        ..
-    } = loaded;
-    ModuleSource::Synthetic(match attr_type {
-        Some("json") => SyntheticContents::Json(text),
-        Some("text") => SyntheticContents::Text(text),
-        Some("bytes") => SyntheticContents::Bytes(text),
-        _ => return ModuleSource::Source { text, response_url },
-    })
-}
-
 impl Interp {
+    /// The module a `with { type: ... }` import loads from `text`: a synthetic
+    /// module, or ordinary source text for an unknown type.
+    fn typed_module_source(&self, loaded: FetchedModule, attr_type: Option<&str>) -> ModuleSource {
+        let FetchedModule {
+            source: text,
+            response_url,
+            ..
+        } = loaded;
+        ModuleSource::Synthetic(match attr_type {
+            Some("json") => SyntheticContents::Json(text),
+            Some("text") => SyntheticContents::Text(text),
+            Some("bytes") => SyntheticContents::Bytes(text),
+            #[cfg(feature = "embed")]
+            Some(kind) => {
+                let Some(factory) = self
+                    .host::<SyntheticFactories>()
+                    .and_then(|factories| factories.0.get(kind))
+                    .copied()
+                else {
+                    return ModuleSource::Source { text, response_url };
+                };
+                SyntheticContents::Host(factory, text)
+            }
+
+            _ => return ModuleSource::Source { text, response_url },
+        })
+    }
     /// The default export of a synthetic module, made from the current Realm's intrinsics
     /// without running author code (ECMA-262 CreateDefaultExportSyntheticModule): a page that
     /// replaces `JSON.parse` or `Uint8Array` cannot change what a JSON or bytes import produces.
     fn synthetic_default_export(&mut self, contents: SyntheticContents) -> Result<Value, Abrupt> {
         match contents {
+            #[cfg(feature = "embed")]
+            SyntheticContents::Host(factory, text) => {
+                let source = Value::from_string(text);
+                self.with_host_callback(|interp| {
+                    crate::scope::invoke_native(factory, interp, Value::Undefined, &[source])
+                })
+                .map_err(Abrupt::Throw)
+            }
             // ParseJSONModule: ParseJSON of the source text, which is host text.
             SyntheticContents::Json(text) => {
                 crate::builtins::parse_json(self, &crate::jstr::from_text(&text))
